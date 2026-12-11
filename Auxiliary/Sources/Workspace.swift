@@ -5,7 +5,7 @@
 //  Created by Kota on 11/9/26.
 //
 public enum Workspace {
-    public protocol `Protocol`: ~Copyable {}
+    protocol `Protocol`: ~Copyable {}
 }
 extension Workspace {
     public struct Typed<T: BitwiseCopyable>: `Protocol` {
@@ -15,6 +15,12 @@ extension Workspace {
         init(base: UnsafeMutableBufferPointer<T>) {
             memory = base[...]
         }
+    }
+}
+extension Workspace.Typed {
+    @inlinable
+    public var remainingCount: Int {
+        memory.count
     }
 }
 extension Workspace.Typed {
@@ -44,6 +50,12 @@ extension Workspace {
         init(base: UnsafeMutableRawBufferPointer) {
             memory = base[...]
         }
+    }
+}
+extension Workspace.Raw {
+    @inlinable
+    public var remainingBytes: Int {
+        memory.count
     }
 }
 extension Workspace.Raw {
