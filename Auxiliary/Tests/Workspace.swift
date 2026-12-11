@@ -12,8 +12,8 @@ struct WorkspaceTestCases {
     @Test
     func raw() {
         let c = Workspace.alloc(byteCount: 256, alignment: MemoryLayout<Int>.alignment) {
-            let a = $0.consume(of: Int.self, capacity: 4)
-            let b = $0.consume(of: Int.self, capacity: 4)
+            let a = $0.consume(as: Int.self, capacity: 4)
+            let b = $0.consume(as: Int.self, capacity: 4)
             _ = a.initialize(from: 0...)
             _ = b.initialize(from: 0...)
             return zip(a, b).map(+)

@@ -17,6 +17,7 @@ public enum Mach {
 	public final class Port: Sendable {
 		@usableFromInline
 		let handle: mach_port_t
+        @inlinable
 		init(permission right: mach_port_right_t) throws (Mach.Error) {
 			let result = withUnsafeTemporaryAllocation(of: mach_port_name_t.self, capacity: 1) {
 				switch mach_port_allocate(mach_task_self_, right, $0.baseAddress) {

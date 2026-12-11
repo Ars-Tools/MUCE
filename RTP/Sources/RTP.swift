@@ -24,7 +24,7 @@ extension RTP.Encoder {
 			Task<Void, Never> {
 				do {
 					var sequence = UInt16.random(in: .min ... .max)
-					for try await (timestamp, payload) in stream {
+                    for try await (timestamp, payload) in stream {
 						sequence = sequence &+ 1
 						future.yield(RTP.Packet(
 							source: ssrc,

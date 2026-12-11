@@ -28,7 +28,7 @@ extension RTPC.Packet {
 	}
 }
 extension RTPC.Packet.Status {
-	subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
+    public subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
 		rawValue[keyPath: keyPath]
 	}
 }

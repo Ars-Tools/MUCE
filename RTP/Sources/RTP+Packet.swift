@@ -238,7 +238,8 @@ extension RTP.Packet {
 	}
 }
 extension RTP.Packet.Status {
-	subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
+	@inlinable
+    public subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
 		rawValue[keyPath: keyPath]
 	}
 }
@@ -256,9 +257,11 @@ extension RTP.Packet.Status {
 	}
 }
 extension RTP.Packet.Status {
+    @inlinable
 	public init(channel: some BinaryInteger) {
 		rawValue = .init(truncatingIfNeeded: (channel << 0) & 0b0000_1111)
 	}
+    @inlinable
 	public var channel: Int {
 		.init(truncatingIfNeeded: (rawValue & 0b0000_1111) >> 0)
 	}
@@ -274,7 +277,8 @@ extension RTP.Packet {
 	}
 }
 extension RTP.Packet.`Type` {
-	subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
+    @inlinable
+	public subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
 		rawValue[keyPath: keyPath]
 	}
 }
@@ -311,6 +315,7 @@ extension RTP.Packet {
 	}
 }
 extension RTP.Packet.Extension {
+    @inlinable
 	init?<T>(parse: inout T) where T: Collection, T.SubSequence == T, T.Element == UInt8 {
 		guard let head = parse.popElement() as Optional<UInt16> else {
 			return nil
@@ -323,6 +328,7 @@ extension RTP.Packet.Extension {
 	}
 }
 extension RTP.Packet.Extension {
+    @inlinable
 	func encode() -> Array<UInt8> {
 		withUnsafeBytes(of: profile, Array<UInt8>.init) +
 		withUnsafeBytes(of: UInt16(truncatingIfNeeded: payload.count).bigEndian, Array<UInt8>.init) +

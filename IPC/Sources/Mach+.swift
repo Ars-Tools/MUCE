@@ -104,7 +104,7 @@ extension Mach {
 	}
 }
 extension Mach.Error {
-	subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
+    public subscript<R>(dynamicMember keyPath: KeyPath<RawValue, R>) -> R {
 		rawValue[keyPath: keyPath]
 	}
 }
