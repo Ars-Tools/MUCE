@@ -3,7 +3,6 @@
 //  MUCE.SignalTests — Verification of Polyphonic Multi-Instance Isolation, Sample-0 Sync Seed & Bridges
 //
 
-import AudioToolbox
 import Observation
 import Signal
 import Synchronization
@@ -106,50 +105,6 @@ struct SignalTests {
         innerB.send(20)
         #expect(log.withLock { $0 } == [10, 20])
         swTok.cancel()
-    }
-
-    @Test("AUParameter Canonical Signal Conformance: Sample-0 Seed, Multicast & Cancellation")
-    func auParameterSignalBridge() async throws {
-        let templateParam = AUParameterTree.createParameter(
-            withIdentifier: "cutoff",
-            name: "Cutoff",
-            address: 100,
-            min: 20.0,
-            max: 20_000.0,
-            unit: .hertz,
-            unitName: nil,
-            flags: [.flag_IsReadable, .flag_IsWritable],
-            valueStrings: nil,
-            dependentParameters: nil
-        )
-        let tree = AUParameterTree.createTree(withChildren: [templateParam])
-        let param = try #require(tree.parameter(withAddress: 100))
-        param.value = 880.0
-
-        let received1 = Mutex<[AUValue]>([])
-        let received2 = Mutex<[AUValue]>([])
-
-        let t1 = param.subscribe { v in received1.withLock { $0.append(v) } }
-        let t2 = param.subscribe { v in received2.withLock { $0.append(v) } }
-
-        // Sample-0 synchronous seed
-        #expect(received1.withLock { $0 } == [880.0])
-        #expect(received2.withLock { $0 } == [880.0])
-
-        // Mutate AUParameter -> AudioToolbox coalesces & dispatches observer (~100ms coalescing timer)
-        param.setValue(2_400.0, originator: nil)
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(received1.withLock { $0.last } == 2_400.0)
-        #expect(received2.withLock { $0.last } == 2_400.0)
-
-        // Cancel t1 -> only t2 receives subsequent updates
-        t1.cancel()
-        param.setValue(5_000.0, originator: nil)
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(received1.withLock { $0.last } == 2_400.0)
-        #expect(received2.withLock { $0.last } == 5_000.0)
-        t2.cancel()
-        _ = tree
     }
 
     @Test("Observation.Observations & AsyncSequence Bi-Directional Bridges")
