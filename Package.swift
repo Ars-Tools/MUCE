@@ -34,6 +34,10 @@ let package = Package(
 			name: "MUCE.Auxiliary",
 			targets: ["Auxiliary"]
 		),
+		.library(
+			name: "MUCE.Signal",
+			targets: ["Signal"]
+		),
     ],
     targets: [
 		.target(
@@ -44,6 +48,15 @@ let package = Package(
 			name: "AuxiliaryTests",
 			dependencies: ["Auxiliary"],
 			path: "Auxiliary/Tests"
+		),
+		.target(
+			name: "Signal",
+			path: "Signal/Sources"
+		),
+		.testTarget(
+			name: "SignalTests",
+			dependencies: ["Signal"],
+			path: "Signal/Tests"
 		),
 		.target(
 			name: "IPC",
