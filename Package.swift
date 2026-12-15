@@ -10,6 +10,8 @@ let package = Package(
 		.macOS(.v26)
 	],
     products: [
+        .library(name: "MUCE.ACP", targets: ["ACP"]),
+        .library(name: "MUCE.MCP", targets: ["MCP"]),
 		.library(
 			name: "MUCE.Communications",
 			targets: ["IPC"]
@@ -40,6 +42,11 @@ let package = Package(
 		),
     ],
     targets: [
+        .target(name: "JSONRPC", path: "JSONRPC/Sources"),
+        .target(name: "ACP", dependencies: ["JSONRPC"], path: "ACP/Sources"),
+        .testTarget(name: "ACPTests", dependencies: ["ACP"], path: "ACP/Tests"),
+        .target(name: "MCP", dependencies: ["JSONRPC"], path: "MCP/Sources"),
+        .testTarget(name: "MCPTests", dependencies: ["MCP"], path: "MCP/Tests"),
 		.target(
 			name: "Auxiliary",
 			path: "Auxiliary/Sources"
