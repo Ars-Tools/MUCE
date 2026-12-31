@@ -43,7 +43,15 @@ struct RealtimePrimitiveTests {
 
     @Test("TripleBufferMailbox preserves tear-free snapshots under concurrent writers & wait-free RT reader")
     func tripleBufferMailboxCoherency() async {
+        #expect(SystemTopology.cacheLineSize >= 64)
+        #if arch(arm64)
+        #expect(SystemTopology.cacheLineSize == 128)
+        #endif
+
         let mailbox = TripleBufferMailbox<Int>(repeating: 7, count: 8)
+        #expect(mailbox.slotStrideBytes >= SystemTopology.cacheLineSize)
+        #expect(mailbox.slotStrideBytes % SystemTopology.cacheLineSize == 0)
+
         let firstAcquire = mailbox.acquireLatest()
         #expect(firstAcquire.updated == false)
         for i in 0..<8 {
@@ -52,15 +60,21 @@ struct RealtimePrimitiveTests {
 
         // Incremental single-element update preserves other elements via persistent staging slot
         mailbox.writeElement(at: 3, 99)
-        let secondAcquire = mailbox.acquireLatest()
-        #expect(secondAcquire.updated == true)
-        #expect(secondAcquire.pointer[0] == 7)
-        #expect(secondAcquire.pointer[3] == 99)
+        mailbox.withLatestValue { ptr in
+            #expect(ptr[0] == 7)
+            #expect(ptr[3] == 99)
+            // Even if writer publishes twice while `withLatestValue` holds `ptr`, `peekPointer()` stays on `ptr`
+            mailbox.writeElement(at: 3, 111)
+            mailbox.writeElement(at: 3, 222)
+            #expect(mailbox.peekPointer() == ptr)
+            #expect(ptr[3] == 99)
+        }
+        #expect(mailbox.readPointer()[3] == 222)
         #expect(mailbox.acquireLatest().updated == false)
 
         // Concurrent multi-writer + single wait-free RT reader tear-freedom stress test
         let vecLen = 32
-        let stressBox = TripleBufferMailbox<Int>(count: vecLen)
+        let stressBox = TripleBufferMailbox<Int>(0..<vecLen)
         let writersDone = Atomic<Bool>(false)
 
         let readerTask = Task.detached {
@@ -144,5 +158,29 @@ struct RealtimePrimitiveTests {
             }
         }
         #expect(overlapDetected.load(ordering: .acquiring) == false)
+    }
+
+    @Test("SharedSequence (.shared) cancels upstream pump task cleanly on 1->0 termination without leaking")
+    func sharedSequenceCancellation() async throws {
+        let pumpCancelled = Atomic<Bool>(false)
+        let source = AsyncStream<Int> { continuation in
+            continuation.yield(10)
+            continuation.onTermination = { term in
+                if case .cancelled = term {
+                    pumpCancelled.store(true, ordering: .releasing)
+                }
+            }
+        }
+        let shared = source.shared
+        let t = Task {
+            for await val in shared {
+                if val == 10 { break }
+            }
+        }
+        await t.value
+        for _ in 0..<50 where !pumpCancelled.load(ordering: .acquiring) {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(pumpCancelled.load(ordering: .acquiring) == true)
     }
 }

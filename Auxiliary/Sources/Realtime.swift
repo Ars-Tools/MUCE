@@ -61,37 +61,42 @@ public final class ScalarMailbox<Element: BitwiseCopyable>: Sendable {
     }
 }
 
-// MARK: - Wait-Free Triple-Buffer Mailbox (Arbitrary Array / Struct Payloads)
+// MARK: - Wait-Free Triple-Buffer Mailbox (Arbitrary Array / Struct Payloads, Single RT Reader)
 
-/// Lock-free / wait-free real-time reader mailbox backed by 64-byte cache-line-isolated `Autorelease.Memory`
-/// slots (`front`, `middle`, `back` + persistent writer `staging`).
+/// Lock-free / wait-free **MPSC** (multi-writer, **single real-time reader**) mailbox backed by
+/// `SystemTopology.cacheLineSize`-isolated `Autorelease.Memory` slots (`front`, `middle`, `back` + persistent writer `staging`).
 ///
 /// - **Writers** serialize through an internal `Synchronization.Mutex`, mutate the persistent `staging` mirror
 ///   (supporting incremental single-element updates as well as full-buffer writes), copy into `back`, and publish
 ///   to `middle` via an atomic `exchange`.
-/// - **Real-time reader** (`acquireLatest()` / `readPointer()`) is **100% wait-free, zero-lock, zero-allocation,
-///   and zero-ARC**, holding exclusive read ownership of the active `front` slot until its next `acquireLatest()`.
+/// - **Single Real-Time Reader** (`withLatestValue` / `acquireLatest` / `peekPointer`) is **100% wait-free, zero-lock,
+///   zero-allocation, and zero-ARC**. Call `withLatestValue` (or `acquireLatest()` once per render block, using
+///   `peekPointer()` for subsequent reads within the same block) from at most **one** RT consumer thread.
 public final class TripleBufferMailbox<Element: BitwiseCopyable>: @unchecked Sendable {
     @usableFromInline static var dirtyBit: UInt8 { 0x80 }
     @usableFromInline static var indexMask: UInt8 { 0x03 }
 
     public let count: Int
-    @usableFromInline let slotStrideBytes: Int
+    public let slotStrideBytes: Int
     @usableFromInline let payloadBytes: Int
     @usableFromInline let storage: Autorelease.Memory
     @usableFromInline let middleState: Atomic<UInt8>
     @usableFromInline let readerFront: Atomic<UInt8>
     private let writerBack: Mutex<UInt8>
+    #if DEBUG
+    @usableFromInline let activeReaders = Atomic<Int>(0)
+    #endif
 
     public init(count: Int) {
         let safeCount = Swift.max(0, count)
         let rawBytes = Swift.max(1, safeCount * MemoryLayout<Element>.stride)
-        let strideBytes = (rawBytes + 63) & ~63
+        let lineBytes = SystemTopology.cacheLineSize
+        let strideBytes = (rawBytes + (lineBytes - 1)) & ~(lineBytes - 1)
         self.count = safeCount
         self.slotStrideBytes = strideBytes
         self.payloadBytes = safeCount * MemoryLayout<Element>.stride
-        // 4 cache-line-isolated slots: 0 (initial front), 1 (initial middle), 2 (initial back), 3 (writer staging)
-        self.storage = Autorelease.Memory(byteCount: strideBytes * 4, alignment: 64, zeroed: true)
+        // 4 coherence-line-isolated slots: 0 (initial front), 1 (initial middle), 2 (initial back), 3 (writer staging)
+        self.storage = Autorelease.Memory(byteCount: strideBytes * 4, alignment: lineBytes, zeroed: true)
         self.readerFront = Atomic<UInt8>(0)
         self.middleState = Atomic<UInt8>(1)
         self.writerBack = Mutex<UInt8>(2)
@@ -181,10 +186,9 @@ public final class TripleBufferMailbox<Element: BitwiseCopyable>: @unchecked Sen
         }
     }
 
-    /// Wait-free RT reader entry point: rotates `middle` into `front` if a newer snapshot was published,
-    /// returning the immutable `front` pointer and whether an update occurred since the last `acquireLatest()`.
-    @inlinable
-    public func acquireLatest() -> (pointer: UnsafePointer<Element>, updated: Bool) {
+    @usableFromInline
+    @inline(__always)
+    func acquireLatestUnchecked() -> (pointer: UnsafePointer<Element>, updated: Bool) {
         let currentFront = readerFront.load(ordering: .relaxed)
         let observed = middleState.load(ordering: .acquiring)
         guard (observed & Self.dirtyBit) != 0 else {
@@ -196,7 +200,41 @@ public final class TripleBufferMailbox<Element: BitwiseCopyable>: @unchecked Sen
         return (slotPointer(nextFront), true)
     }
 
-    /// Wait-free RT reader convenience returning the latest published `Element` pointer.
+    /// Wait-free RT reader entry point: rotates `middle` into `front` if a newer snapshot was published,
+    /// returning the immutable `front` pointer and whether an update occurred since the last `acquireLatest()`.
+    @inlinable
+    public func acquireLatest() -> (pointer: UnsafePointer<Element>, updated: Bool) {
+        #if DEBUG
+        let prevReaders = activeReaders.wrappingAdd(1, ordering: .acquiringAndReleasing).oldValue
+        assert(prevReaders == 0, "TripleBufferMailbox is single-RT-reader (MPSC); concurrent readers detected.")
+        defer { _ = activeReaders.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
+        #endif
+        return acquireLatestUnchecked()
+    }
+
+    /// Scoped wait-free RT reader helper: acquires the latest snapshot once for the entire `body` closure
+    /// so nested reads via the passed pointer cannot rotate `front` mid-block.
+    @inlinable
+    public func withLatestValue<R>(_ body: (UnsafePointer<Element>) throws -> R) rethrows -> R {
+        #if DEBUG
+        let prevReaders = activeReaders.wrappingAdd(1, ordering: .acquiringAndReleasing).oldValue
+        assert(prevReaders == 0, "TripleBufferMailbox is single-RT-reader (MPSC); nested or concurrent reader detected.")
+        defer { _ = activeReaders.wrappingSubtract(1, ordering: .acquiringAndReleasing) }
+        #endif
+        let ptr = acquireLatestUnchecked().pointer
+        return try body(ptr)
+    }
+
+    /// Scoped wait-free RT reader helper providing a bounded `UnsafeBufferPointer<Element>` over the latest snapshot.
+    @inlinable
+    public func withLatestBuffer<R>(_ body: (UnsafeBufferPointer<Element>) throws -> R) rethrows -> R {
+        try withLatestValue { ptr in
+            try body(UnsafeBufferPointer(start: ptr, count: count))
+        }
+    }
+
+    /// Wait-free RT reader convenience returning the latest published `Element` pointer (rotates at most once per call;
+    /// use `peekPointer()` or `withLatestValue(_:)` if reading multiple times within the same render block).
     @inlinable
     public func readPointer() -> UnsafePointer<Element> {
         acquireLatest().pointer

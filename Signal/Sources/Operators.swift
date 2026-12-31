@@ -294,8 +294,27 @@ final class SharedBroadcastHub<Upstream: Signal>: Sendable {
         state.withLock { $0.subscribers.count }
     }
 
+    private final class SeedDeliveryGate: Sendable {
+        let delivered = Mutex(false)
+    }
+
     @usableFromInline
     func subscribe(_ yield: @escaping @Sendable (Element) -> Void) -> any CancellableToken {
+        // When `replay == true`, guard initial seed delivery with `seedGate` so a concurrent live emission
+        // can never be followed out-of-order by an older cached seed.
+        let seedGate: Optional<SeedDeliveryGate> = replay ? SeedDeliveryGate() : .none
+        let effectiveYield: @Sendable (Element) -> Void
+        if let seedGate {
+            effectiveYield = { element in
+                seedGate.delivered.withLock { flag in
+                    flag = true
+                }
+                yield(element)
+            }
+        } else {
+            effectiveYield = yield
+        }
+
         let registration = state.withLock { s -> (
             id: UInt64,
             startGen: Optional<UInt64>,
@@ -305,7 +324,7 @@ final class SharedBroadcastHub<Upstream: Signal>: Sendable {
             let id = s.nextID
             s.nextID &+= 1
             let wasEmpty = s.subscribers.isEmpty
-            s.subscribers.append(SubscriberSlot(id: id, yield: yield))
+            s.subscribers.append(SubscriberSlot(id: id, yield: effectiveYield))
             if wasEmpty {
                 s.generation &+= 1
                 s.emittedInGeneration = false
@@ -332,12 +351,30 @@ final class SharedBroadcastHub<Upstream: Signal>: Sendable {
                 return (.none, seed)
             }
             orphanToken?.cancel()
-            if let fallbackSeed {
-                yield(fallbackSeed)
+            if let fallbackSeed, let seedGate {
+                let shouldEmitFallback = seedGate.delivered.withLock { flag -> Bool in
+                    guard !flag else { return false }
+                    flag = true
+                    return true
+                }
+                if shouldEmitFallback {
+                    yield(fallbackSeed)
+                }
             }
         case .none:
             if let cached = registration.cachedForJoiner {
-                yield(cached)
+                if let seedGate {
+                    let shouldEmitCached = seedGate.delivered.withLock { flag -> Bool in
+                        guard !flag else { return false }
+                        flag = true
+                        return true
+                    }
+                    if shouldEmitCached {
+                        yield(cached)
+                    }
+                } else {
+                    yield(cached)
+                }
             }
         }
 

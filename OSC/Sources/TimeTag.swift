@@ -27,8 +27,22 @@ extension TimeTag: ExpressibleByIntegerLiteral {
 }
 extension TimeTag: ExpressibleByFloatLiteral {
 	public init(floatLiteral value: TimeInterval) {
+		guard value.isFinite else {
+			rawValue = value > 0 ? ~0 : 0
+			return
+		}
+		if value <= 0 {
+			rawValue = 0
+			return
+		}
+		if value >= TimeInterval(UInt32.max) {
+			rawValue = ~0
+			return
+		}
 		let (integer, fraction) = modf(value)
-		rawValue = .init(integer) << 32 &+ .init(fraction * .init(1 << 32))
+		let sec = RawValue(integer)
+		let frac = RawValue((fraction * TimeInterval(1 << 32)).rounded(.down))
+		rawValue = (sec << 32) &+ frac
 	}
 }
 extension TimeTag {
@@ -77,31 +91,51 @@ extension TimeTag: CustomStringConvertible {
 extension TimeTag {
 	public init(date: Date) {
 		assert(MemoryLayout<RawValue>.size == 8)
-		let (integer, fraction) = modf(date.timeIntervalSince1970)
-		rawValue = (RawValue(integer) &+ 2_208_988_800) << 32 &+ RawValue(fraction * .init(1 << 32))
+		let ntpSeconds = date.timeIntervalSince1970 + 2_208_988_800.0
+		guard ntpSeconds.isFinite, ntpSeconds > 0 else {
+			rawValue = ntpSeconds.isInfinite && ntpSeconds > 0 ? ~0 : 0
+			return
+		}
+		if ntpSeconds >= TimeInterval(UInt32.max) {
+			rawValue = ~0
+			return
+		}
+		let (integer, fraction) = modf(ntpSeconds)
+		let sec = RawValue(integer)
+		let frac = RawValue((fraction * TimeInterval(1 << 32)).rounded(.toNearestOrAwayFromZero))
+		rawValue = (sec << 32) &+ frac
 	}
 }
 extension Date {
 	public init(_ time: TimeTag) {
 		assert(MemoryLayout<TimeTag.RawValue>.size == 8)
-		let integer = (time.rawValue >> 32 ) &- 2_208_988_800
-		let fraction = time.rawValue % ( 1 << 32 )
-		self.init(timeIntervalSince1970: .init(integer) + .init(fraction) / .init(1 << 32))
+		let ntpInteger = Int64(time.rawValue >> 32) - 2_208_988_800
+		let fraction = time.rawValue & 0xFFFF_FFFF
+		self.init(timeIntervalSince1970: TimeInterval(ntpInteger) + TimeInterval(fraction) / TimeInterval(1 << 32))
 	}
 }
-// with Duration, by logb(10^18 / (gcd(10^18, 2^32) = 262144) = 3814697265625) = 41.7
+// with Duration (exact UInt128 conversion without 2^32 carry overflow)
 extension TimeTag {
 	public init(duration: Duration) {
 		let (seconds, attoseconds) = duration.components
-		let fraction = RawValue(attoseconds) &* 2 / 465661287
-		rawValue = .init(seconds) << 32 &+ fraction
+		if seconds < 0 || (seconds == 0 && attoseconds <= 0) {
+			rawValue = 0
+			return
+		}
+		if seconds > Int64(UInt32.max) {
+			rawValue = ~0
+			return
+		}
+		let fraction = (UInt128(attoseconds) << 32) / 1_000_000_000_000_000_000
+		rawValue = (RawValue(seconds) << 32) &+ RawValue(fraction)
 	}
 }
 extension Duration {
 	public init(_ time: TimeTag) {
-		let integer = time.rawValue >> 32
-		let fraction = time.rawValue % ( 1 << 32 )
-		self.init(secondsComponent: .init(integer), attosecondsComponent: .init(fraction) &* 1862645149 / 8 )
+		let integer = Int64(time.rawValue >> 32)
+		let fraction = UInt128(time.rawValue & 0xFFFF_FFFF)
+		let atto = Int64((fraction * 1_000_000_000_000_000_000) >> 32)
+		self.init(secondsComponent: integer, attosecondsComponent: atto)
 	}
 }
 // with CMTime

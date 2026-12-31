@@ -5,11 +5,15 @@
 //  Created by Kota on 4/1/R7.
 //
 @dynamicMemberLookup
-@frozen public struct Symbol: RawRepresentable & Sendable {
+@frozen public struct Symbol: RawRepresentable & Hashable & Sendable {
 	public typealias RawValue = Substring
 	public var rawValue: RawValue
 	public init(rawValue: RawValue) {
 		self.rawValue = rawValue
+	}
+	@inlinable
+	public func hash(into hasher: inout Hasher) {
+		rawValue.hash(into: &hasher)
 	}
 }
 extension Symbol: Codable {

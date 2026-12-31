@@ -14,6 +14,7 @@ import let Darwin.errno
 import let Darwin.STDIN_FILENO
 import let Darwin.STDOUT_FILENO
 import let Darwin.STDERR_FILENO
+import enum Darwin.POSIXErrorCode
 import typealias Network.NWError
 import typealias Synchronization.Mutex
 @preconcurrency import typealias Dispatch.DispatchQueue
@@ -44,30 +45,50 @@ public enum IO {
 	public final class Reader: Com {
 		@usableFromInline
 		let handle: Int32
+		@usableFromInline
+		let closeOnDeinit: Bool
 		public init(handle fileDescriptor: Int32) {
 			handle = fileDescriptor
+			closeOnDeinit = true
+		}
+		public init(handle fileDescriptor: Int32, closeOnDeinit: Bool) {
+			handle = fileDescriptor
+			self.closeOnDeinit = closeOnDeinit
 		}
 		deinit {
+			guard closeOnDeinit else { return }
 			switch close(handle) {
 			case.zero:
 				break
 			default:
-				log(debug: .posix(.init(rawValue: errno).unsafelyUnwrapped))
+				if let code = POSIXErrorCode(rawValue: errno) {
+					log(debug: .posix(code))
+				}
 			}
 		}
 	}
 	public final class Writer: Com {
 		@usableFromInline
 		let handle: Int32
+		@usableFromInline
+		let closeOnDeinit: Bool
 		public init(handle fileDescriptor: Int32) {
 			handle = fileDescriptor
+			closeOnDeinit = true
+		}
+		public init(handle fileDescriptor: Int32, closeOnDeinit: Bool) {
+			handle = fileDescriptor
+			self.closeOnDeinit = closeOnDeinit
 		}
 		deinit {
+			guard closeOnDeinit else { return }
 			switch close(handle) {
 			case.zero:
 				break
 			default:
-				log(debug: .posix(.init(rawValue: errno).unsafelyUnwrapped))
+				if let code = POSIXErrorCode(rawValue: errno) {
+					log(debug: .posix(code))
+				}
 			}
 		}
 	}
@@ -76,15 +97,21 @@ extension IO.Reader {
 	@_disfavoredOverload
 	@inlinable
 	public func recv(count: Int) -> Result<Array<UInt8>, NWError> {
-		let data = Array<UInt8>(unsafeUninitializedCapacity: count) {
-			$1 = Darwin.read(handle, $0.baseAddress, $0.count)
+		var readErrno: Int32 = 0
+		var failed = false
+		let data = Array<UInt8>(unsafeUninitializedCapacity: Swift.max(0, count)) {
+			let n = Darwin.read(handle, $0.baseAddress, $0.count)
+			if n < 0 {
+				readErrno = errno
+				failed = true
+				$1 = 0
+			} else {
+				$1 = n
+			}
 		}
-		return switch data.count {
-		case ..<0:
-			.failure(.posix(.init(rawValue: errno).unsafelyUnwrapped))
-		default:
-			.success(data)
-		}
+		return failed
+			? .failure(.posix(POSIXErrorCode(rawValue: readErrno) ?? .EIO))
+			: .success(data)
 	}
 	public func recv(count: Int) throws(NWError) -> Array<UInt8> {
 		try recv(count: count).get()
@@ -153,61 +180,89 @@ extension IO.Writer {
 	}
 	public func send(stream: some AsyncSequence<some RangeReplaceableCollection<UInt8> & Sendable, any Error> & Sendable, on queue: Optional<DispatchQueue> = .none) -> some AsyncSequence<Void, any Error> & Sendable {
 		AsyncThrowingStream { future in
-			let buffer = Mutex<ArraySlice<UInt8>>(.init())
+			let state = Mutex<(buffer: ArraySlice<UInt8>, isSuspended: Bool, isCancelled: Bool, upstreamFinished: Bool)>((.init(), true, false, false))
 			let source = DispatchSource.makeWriteSource(fileDescriptor: handle, queue: queue)
-			let cancel = DispatchSemaphore(value: 0)
-			future.onTermination = {
-				switch $0 {
-				case.cancelled:
-					break
-				case.finished:
-					break
-				@unknown default:
-					break
-				}
-				buffer.withLock {
-					if !source.isCancelled {
-						source.cancel()
+			let cancelSource: @Sendable () -> Void = {
+				let shouldCancel = state.withLock { s -> Bool in
+					guard !s.isCancelled else { return false }
+					s.isCancelled = true
+					s.buffer.removeAll()
+					if s.isSuspended {
+						s.isSuspended = false
+						source.resume()
 					}
-					$0.removeAll()
+					return true
 				}
-				cancel.wait() // avoid bug
+				if shouldCancel {
+					source.cancel()
+				}
+			}
+			future.onTermination = { _ in
+				cancelSource()
 			}
 			source.setEventHandler(flags: .barrier) { [weak source] in
-				buffer.withLock {
-					guard let source, 0 < source.data else { return }
-					switch $0.isEmpty {
+				var finishAfterUnlock = false
+				var failureAfterUnlock: Optional<any Error> = .none
+				state.withLock { s in
+					guard let source, !s.isCancelled, 0 < source.data else { return }
+					switch s.buffer.isEmpty {
 					case true:
-						source.suspend()
+						switch (s.upstreamFinished, s.isSuspended) {
+						case (true, _):
+							finishAfterUnlock = true
+						case (false, false):
+							s.isSuspended = true
+							source.suspend()
+						case (false, true):
+							break
+						}
 					case false:
 						do {
-							try $0.removeFirst($0.prefix(.init(source.data)).withUnsafeBufferPointer(self.send(data:)))
+							let written = try s.buffer.prefix(Int(source.data)).withUnsafeBufferPointer(self.send(data:))
+							s.buffer.removeFirst(written)
 							future.yield()
+							if s.buffer.isEmpty && s.upstreamFinished {
+								finishAfterUnlock = true
+							}
 						} catch {
-							future.finish(throwing: error)
+							failureAfterUnlock = .some(error)
 						}
 					}
 				}
-			}
-			source.setCancelHandler(flags: .barrier) { [weak source] in
-				buffer.withLock {
-					guard let source else { return }
-					source.resume() // avoid bug
-					$0.removeAll()
+				switch (failureAfterUnlock, finishAfterUnlock) {
+				case (.some(let err), _):
+					future.finish(throwing: err)
+				case (.none, true):
+					future.finish()
+				case (.none, false):
+					break
 				}
-				cancel.signal()
+			}
+			source.setCancelHandler(flags: .barrier) { [self] in
+				_ = self
+				state.withLock { s in
+					s.buffer.removeAll()
+				}
 			}
 			Task {
 				do {
 					for try await packet in stream where [!packet.isEmpty, !Task.isCancelled].allSatisfy(\.self) {
-						buffer.withLock {
-							$0.append(contentsOf: packet)
-							if !source.isCancelled {
+						state.withLock { s in
+							guard !s.isCancelled else { return }
+							s.buffer.append(contentsOf: packet)
+							if s.isSuspended {
+								s.isSuspended = false
 								source.resume()
 							}
 						}
 					}
-					future.finish()
+					let finishImmediately = state.withLock { s -> Bool in
+						s.upstreamFinished = true
+						return s.buffer.isEmpty || s.isCancelled
+					}
+					if finishImmediately {
+						future.finish()
+					}
 				} catch {
 					future.finish(throwing: error)
 				}
@@ -217,9 +272,9 @@ extension IO.Writer {
 }
 extension IO {
 	public enum Std {
-		public static let In = Reader(handle: STDIN_FILENO) // Never close
-		public static let Out = Writer(handle: STDOUT_FILENO) // Never close
-		public static let Err = Writer(handle: STDERR_FILENO) // Never close
+		public static let In = Reader(handle: STDIN_FILENO, closeOnDeinit: false)
+		public static let Out = Writer(handle: STDOUT_FILENO, closeOnDeinit: false)
+		public static let Err = Writer(handle: STDERR_FILENO, closeOnDeinit: false)
 	}
 	@_disfavoredOverload
 	@inlinable

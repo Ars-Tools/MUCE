@@ -13,28 +13,32 @@ extension Packet {
 		self = .Message(address: address.replacingOccurrences(of: "\0", with: ""), arguments: .init(arguments))
 	}
 	public init(messages: some Sequence<(some StringProtocol, some Sequence<Argument>)>, at timestamp: TimeTag = .immediately) {
-		self = .Bundle(timestamp: timestamp, packets: messages.map(Self.init(address:with:)))
+		self = .Bundle(timestamp: timestamp, packets: messages.map { Packet(address: $0.0, with: $0.1) })
 	}
 }
 extension Packet {
 	public init?(decode data: some RangeReplaceableCollection<UInt8>, context: Context = .default) {
 		var data = data
-		guard let bundle = data.pop(until: 0) else { return nil }
-		data.removeFirst(4 - bundle.count % 4)
+		guard let bundle = data.pop(until: 0),
+			  data.pop(count: 4 - bundle.count % 4) != nil else { return nil }
 		switch String(decoding: bundle, as: UTF8.self) {
 		case "#bundle":
 			guard let timestamp = data.pop().map(TimeTag.RawValue.init(bigEndian:)).flatMap(TimeTag.init(rawValue:)) else { return nil }
 			var packets = Array<Packet>()
-			while let count = data.pop().map(UInt32.init(bigEndian:)).flatMap(Int.init(exactly:)) {
-				guard let chunk = data.pop(count: count), let payload = Packet(decode: chunk, context: context) else { return nil }
+			while !data.isEmpty {
+				guard let count = data.pop().map(UInt32.init(bigEndian:)).flatMap(Int.init(exactly:)),
+					  count >= 0,
+					  let chunk = data.pop(count: count),
+					  let payload = Packet(decode: chunk, context: context) else { return nil }
 				packets.append(payload)
 			}
 			self = .Bundle(timestamp: timestamp, packets: packets)
 		case let address:
-			guard let head = data.pop(until: 0) else { return nil }
-			data.removeFirst(4 - head.count % 4)
+			guard let head = data.pop(until: 0),
+				  data.pop(count: 4 - head.count % 4) != nil else { return nil }
 			var tags = Substring(decoding: head, as: UTF8.self)
-			guard "," == tags.removeFirst() else { return nil }
+			guard tags.first == "," else { return nil }
+			tags.removeFirst()
 			var payload = (tags: "[" + tags + "]" as Substring, data: data)
 			guard let arguments = Array<Argument>(decode: &payload, context: context) else { return nil }
 			self = .Message(address: address, arguments: arguments)
@@ -44,12 +48,9 @@ extension Packet {
 		switch self {
 		case.Bundle(let time, let packets):
 			var data = Data()
-			"#bundle".withCString(encodedAs: UTF8.self) {
-				let whole = UnsafeBufferPointer(start: $0, count: .max)
-				guard let value = whole.firstIndex(of: 0).map(whole.prefix(upTo:)) else { return }
-				data.append(contentsOf: value)
-				data.append(contentsOf: repeatElement(0, count: 4 - value.count % 4))
-			}
+			let bundleHeader = Array("#bundle".utf8)
+			data.append(contentsOf: bundleHeader)
+			data.append(contentsOf: repeatElement(0, count: 4 - bundleHeader.count % 4))
 			withUnsafeBytes(of: time.rawValue.bigEndian) {
 				data.append(contentsOf: $0)
 			}
@@ -66,22 +67,16 @@ extension Packet {
 			return data
 		case.Message(let address, let arguments):
 			var data = Data()
-			address.withCString(encodedAs: UTF8.self) {
-				let whole = UnsafeBufferPointer(start: $0, count: .max)
-				guard let value = whole.firstIndex(of: 0).map(whole.prefix(upTo:)) else { return }
-				data.append(contentsOf: value)
-				data.append(contentsOf: repeatElement(0, count: 4 - value.count % 4))
-			}
+			let addrBytes = Array(address.utf8)
+			data.append(contentsOf: addrBytes)
+			data.append(contentsOf: repeatElement(0, count: 4 - addrBytes.count % 4))
 			var payload = (tags: "," as Substring, data: Data())
 			arguments.forEach {
 				$0.encode(into: &payload)
 			}
-			payload.tags.withCString(encodedAs: UTF8.self) {
-				let whole = UnsafeBufferPointer(start: $0, count: .max)
-				guard let value = whole.firstIndex(of: 0).map(whole.prefix(upTo:)) else { return }
-				data.append(contentsOf: value)
-				data.append(contentsOf: repeatElement(0, count: 4 - value.count % 4))
-			}
+			let tagBytes = Array(payload.tags.utf8)
+			data.append(contentsOf: tagBytes)
+			data.append(contentsOf: repeatElement(0, count: 4 - tagBytes.count % 4))
 			data.append(contentsOf: payload.data)
 			data.append(contentsOf: repeatElement(0, count: 3 - ( 3 + payload.data.count ) % 4))
 			return data

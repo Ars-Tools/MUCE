@@ -41,20 +41,18 @@ extension Float32: Argument {
 extension StringProtocol {
 	@inlinable
 	public init?(decode payload: inout (tags: Substring, data: some RangeReplaceableCollection<UInt8>), context: Context) {
-		guard case.some("s") = payload.tags.first, let value = payload.data.pop(until: 0) else { return nil }
+		guard case.some("s") = payload.tags.first,
+			  let value = payload.data.pop(until: 0),
+			  payload.data.pop(count: 4 - value.count % 4) != nil else { return nil }
 		self.init(decoding: value, as: UTF8.self)
-		payload.data.removeFirst(4 - value.count % 4)
 		payload.tags.removeFirst()
 	}
 	@inlinable
 	public func encode(into payload: inout (tags: Substring, data: some RangeReplaceableCollection<UInt8>)) {
-		withCString(encodedAs: UTF8.self) {
-			let whole = UnsafeBufferPointer(start: $0, count: .max)
-			let value = whole.firstIndex(of: 0).map(whole.prefix(upTo:)).unsafelyUnwrapped
-			payload.data.append(contentsOf: value)
-			payload.data.append(contentsOf: repeatElement(0, count: 4 - value.count % 4))
-			payload.tags.append("s")
-		}
+		let bytes = Array(utf8.prefix { $0 != 0 })
+		payload.data.append(contentsOf: bytes)
+		payload.data.append(contentsOf: repeatElement(0, count: 4 - bytes.count % 4))
+		payload.tags.append("s")
 	}
 }
 extension String: Argument {}
@@ -62,9 +60,13 @@ extension Substring: Argument {}
 extension RangeReplaceableCollection<UInt8> {
 	@inlinable
 	public init?(decode payload: inout (tags: Substring, data: some RangeReplaceableCollection<UInt8>), context: Context) {
-		guard case.some("b") = payload.tags.first, let count = payload.data.pop().map(UInt32.init(bigEndian:)).map(Int.init(truncatingIfNeeded:)) else { return nil }
-		self.init(payload.data.prefix(count))
-		payload.data.removeFirst(3 - ( 3 + count ) % 4)
+		guard case.some("b") = payload.tags.first,
+			  let rawLen = payload.data.pop().map(UInt32.init(bigEndian:)),
+			  let count = Int(exactly: rawLen),
+			  count >= 0,
+			  let slice = payload.data.pop(count: count),
+			  payload.data.pop(count: 3 - ( 3 + count ) % 4) != nil else { return nil }
+		self.init(slice)
 		payload.tags.removeFirst()
 	}
 	@inlinable
@@ -111,20 +113,18 @@ extension Float64: Argument {
 extension Symbol: Argument {
 	@inlinable
 	public init?(decode payload: inout (tags: Substring, data: some RangeReplaceableCollection<UInt8>), context: Context) {
-		guard case.some("S") = payload.tags.first, let value = payload.data.pop(until: 0) else { return nil }
+		guard case.some("S") = payload.tags.first,
+			  let value = payload.data.pop(until: 0),
+			  payload.data.pop(count: 4 - value.count % 4) != nil else { return nil }
 		self.init(decoding: value, as: UTF8.self)
-		payload.data.removeFirst(4 - value.count % 4)
 		payload.tags.removeFirst()
 	}
 	@inlinable
 	public func encode(into payload: inout (tags: Substring, data: some RangeReplaceableCollection<UInt8>)) {
-		withCString(encodedAs: UTF8.self) {
-			let whole = UnsafeBufferPointer(start: $0, count: .max)
-			let value = whole.firstIndex(of: 0).map(whole.prefix(upTo:)).unsafelyUnwrapped
-			payload.data.append(contentsOf: value)
-			payload.data.append(contentsOf: repeatElement(0, count: 4 - value.count % 4))
-			payload.tags.append("S")
-		}
+		let bytes = Array(rawValue.utf8.prefix { $0 != 0 })
+		payload.data.append(contentsOf: bytes)
+		payload.data.append(contentsOf: repeatElement(0, count: 4 - bytes.count % 4))
+		payload.tags.append("S")
 	}
 }
 extension Character: Argument {
@@ -204,7 +204,7 @@ extension Arguments {
 				case.some(let element):
 					append(element)
 				case.none:
-					break
+					return nil
 				}
 			}
 		}

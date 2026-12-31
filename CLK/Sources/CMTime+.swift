@@ -13,20 +13,39 @@ extension CMTime {
 	@inlinable
 	public init(duration: Swift.Duration) {
 		let (seconds, attoseconds) = duration.components
-		let factor = gcd(1_000_000_000_000_000_000, attoseconds)
-		let scale = 1_000_000_000_000_000_000 / factor
-		self.init(value: seconds * scale + attoseconds / factor , timescale: .init(scale))
+		let attoPerSec: Int128 = 1_000_000_000_000_000_000
+		let factor = gcd(attoPerSec, Swift.abs(Int128(attoseconds)))
+		let rawScale = attoPerSec / factor
+		if rawScale <= Int128(Int32.max),
+		   let exactValue = Int64(exactly: Int128(seconds) * rawScale + Int128(attoseconds) / factor) {
+			self.init(value: exactValue, timescale: Int32(rawScale))
+			return
+		}
+		let nsScale: Int128 = 1_000_000_000
+		let targetScale = seconds == 0
+			? nsScale
+			: Swift.min(nsScale, Swift.max(1, (Int128(Int64.max) - nsScale) / Swift.abs(Int128(seconds))))
+		let roundedSub = (Int128(attoseconds) * targetScale + attoPerSec / 2) / attoPerSec
+		if let clamped = Int64(exactly: Int128(seconds) * targetScale + roundedSub) {
+			self.init(value: clamped, timescale: Int32(targetScale))
+		} else {
+			self = seconds >= 0 ? .positiveInfinity : .negativeInfinity
+		}
 	}
 }
 extension Duration {
 	public init(_ time: CMTime) {
-		precondition(time.isNumeric)
-		let integer = time.value / .init(time.timescale)
-		let fraction = time.value % .init(time.timescale)
-		let factor = gcd(1_000_000_000_000_000_000, CMTimeValue(time.timescale))
-		let multiplier = 1_000_000_000_000_000_000 / factor
-		let divisor = CMTimeValue(time.timescale) / factor
-		self.init(secondsComponent: integer, attosecondsComponent: fraction * multiplier / divisor)
+		precondition(time.isNumeric && time.timescale > 0)
+		let scale = Int128(time.timescale)
+		let val = Int128(time.value)
+		var sec = val / scale
+		var rem = val % scale
+		if rem < 0 {
+			sec -= 1
+			rem += scale
+		}
+		let atto = (rem * 1_000_000_000_000_000_000) / scale
+		self.init(secondsComponent: Int64(clamping: sec), attosecondsComponent: Int64(atto))
 	}
 }
 extension Sequence {
@@ -191,18 +210,19 @@ extension CMTime: @retroactive ExpressibleByFloatLiteral {
 		}
 	}
 	public init(floatLiteral value: FloatLiteralType) {
-		self = if value.isZero {
-			.zero
-		} else if value.isSignalingNaN {
-			.invalid
-		} else if value.isNaN {
-			.indefinite
-		} else if value.isInfinite, case(.plus) = value.sign {
-			.positiveInfinity
-		} else if value.isInfinite, case(.minus) = value.sign {
-			.negativeInfinity
-		} else {
-			.init(approximate: value)
+		switch (value.floatingPointClass, value.sign) {
+		case (.positiveZero, _), (.negativeZero, _):
+			self = .zero
+		case (.signalingNaN, _):
+			self = .invalid
+		case (.quietNaN, _):
+			self = .indefinite
+		case (.positiveInfinity, _):
+			self = .positiveInfinity
+		case (.negativeInfinity, _):
+			self = .negativeInfinity
+		case (.positiveNormal, _), (.negativeNormal, _), (.positiveSubnormal, _), (.negativeSubnormal, _):
+			self = .init(approximate: value)
 		}
 	}
 }

@@ -90,7 +90,7 @@ extension IPv4Endpoint: @unchecked @retroactive Sendable, IPEndpoint  {
 	public static let family: Int32 = AF_INET
 	public init(addr: IPv4Address, port: NWEndpoint.Port) {
 		self.init(
-			sin_len: .init(INET_ADDRSTRLEN),
+			sin_len: UInt8(MemoryLayout<sockaddr_in>.size),
 			sin_family: .init(type(of: self).family),
 			sin_port: port.rawValue.bigEndian,
 			sin_addr: addr.rawValue.withUnsafeBytes { $0.load(as: in_addr.self) },
@@ -135,7 +135,7 @@ extension IPv6Endpoint: @retroactive @unchecked Sendable, IPEndpoint {
 	public static let family: Int32 = AF_INET6
 	public init(addr: IPv6Address, port: NWEndpoint.Port) {
 		self.init(
-			sin6_len: .init(INET6_ADDRSTRLEN),
+			sin6_len: UInt8(MemoryLayout<sockaddr_in6>.size),
 			sin6_family: .init(type(of: self).family),
 			sin6_port: port.rawValue.bigEndian,
 			sin6_flowinfo: 0,

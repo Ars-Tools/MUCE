@@ -24,7 +24,9 @@ public struct Buffer<Element: BitwiseCopyable>: Sendable {
     public init(storage: Autorelease.Memory, byteOffset: Int = 0, count: Int) {
         let safeOffset = Swift.max(0, byteOffset)
         let safeCount = Swift.max(0, count)
-        precondition(safeOffset + safeCount * MemoryLayout<Element>.stride <= storage.count)
+        let (byteLength, mulOverflow) = safeCount.multipliedReportingOverflow(by: MemoryLayout<Element>.stride)
+        let (endByte, addOverflow) = safeOffset.addingReportingOverflow(byteLength)
+        precondition(!mulOverflow && !addOverflow && endByte <= storage.count)
         self.storage = storage
         self.byteOffset = safeOffset
         self.bounds = 0..<safeCount
@@ -111,9 +113,9 @@ extension Buffer {
 }
 
 extension Buffer {
-    /// Readonly / copy-on-write file mapping delegated to `Autorelease.Memory(ro:)`.
+    /// Readonly / copy-on-write file mapping delegated to `Autorelease.Memory(ro:copyOnWrite:)`.
     public init(at path: String) throws {
-        let mem = try Autorelease.Memory(ro: path)
+        let mem = try Autorelease.Memory(ro: path, copyOnWrite: true)
         let elementCount = mem.count / Swift.max(1, MemoryLayout<Element>.stride)
         storage = mem
         byteOffset = 0

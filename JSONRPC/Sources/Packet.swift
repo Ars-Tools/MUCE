@@ -12,13 +12,22 @@ public enum Value: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if c.decodeNil() { self = .null }
-        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
-        else if let i = try? c.decode(Int64.self) { self = .integer(i) }
-        else if let n = try? c.decode(Decimal.self) { self = .number(n) }
-        else if let s = try? c.decode(String.self) { self = .string(s) }
-        else if let a = try? c.decode([Value].self) { self = .array(a) }
-        else { self = .object(try c.decode([String: Value].self)) }
+        switch true {
+        case c.decodeNil():
+            self = .null
+        case _ where (try? c.decode(Bool.self)) != nil:
+            self = .bool(try c.decode(Bool.self))
+        case _ where (try? c.decode(Int64.self)) != nil:
+            self = .integer(try c.decode(Int64.self))
+        case _ where (try? c.decode(Decimal.self)) != nil:
+            self = .number(try c.decode(Decimal.self))
+        case _ where (try? c.decode(String.self)) != nil:
+            self = .string(try c.decode(String.self))
+        case _ where (try? c.decode([Value].self)) != nil:
+            self = .array(try c.decode([Value].self))
+        default:
+            self = .object(try c.decode([String: Value].self))
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -112,14 +121,24 @@ public enum Packet: Sendable, Equatable, Codable {
             let method = try c.decode(String.self, forKey: .method)
             let params = c.contains(.params) ? try c.decode(Value.self, forKey: .params) : nil
             if let params, params.object == nil && params.array == nil { throw invalid }
-            if let id { self = .request(id: id, method: method, params: params) }
-            else if !c.contains(.id) { self = .notification(method: method, params: params) }
-            else { throw invalid }
+            switch (id, c.contains(.id)) {
+            case (.some(let id), _):
+                self = .request(id: id, method: method, params: params)
+            case (.none, false):
+                self = .notification(method: method, params: params)
+            case (.none, true):
+                throw invalid
+            }
         } else {
             guard c.contains(.id), !c.contains(.params), c.contains(.result) != c.contains(.error) else { throw invalid }
-            if c.contains(.error) { self = .failure(id: id, error: try c.decode(Fault.self, forKey: .error)) }
-            else if let id { self = .response(id: id, result: try c.decode(Value.self, forKey: .result)) }
-            else { throw invalid }
+            switch (c.contains(.error), id) {
+            case (true, let maybeID):
+                self = .failure(id: maybeID, error: try c.decode(Fault.self, forKey: .error))
+            case (false, .some(let id)):
+                self = .response(id: id, result: try c.decode(Value.self, forKey: .result))
+            case (false, .none):
+                throw invalid
+            }
         }
     }
 

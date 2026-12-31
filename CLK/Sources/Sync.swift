@@ -42,7 +42,11 @@ extension SynchroniseSource {
 	}
 }
 extension Synchronisable {
-    public func`import`<Endpoint: IPEndpoint>(from endpoint: Endpoint, on queue: Optional<DispatchQueue> = .none) async throws {
+    public func `import`<Endpoint: IPEndpoint>(
+        from endpoint: Endpoint,
+        interval: CMTime = 1,
+        on queue: Optional<DispatchQueue> = .none
+    ) async throws {
         try await withThrowingTaskGroup {
             let socket = try Udp.Socket<Endpoint>()
             let notify = try CMTimebase(sourceClock: .hostTimeClock)
@@ -55,36 +59,41 @@ extension Synchronisable {
                     let t = CMTimeMultiplyByRatio(CMTimeAdd(r, s), multiplier: 1, divisor: 2)
                     let ε = CMTimeMultiplyByRatio(CMTimeSubtract(r, s), multiplier: 1, divisor: 2)
                     let χ = CMTimeSubtract(n, CMTimeMultiplyByFloat64(ε, multiplier: rate))
-                    if σ != sign { // CMTimeCompare(σ, sign)
-                        
-                    } else if p != anchor.p {
+                    switch true {
+                    case σ != sign:
+                        break
+                    case p != anchor.p:
                         anchor.ε = .positiveInfinity
                         anchor.p = p
-                    } else if ε < anchor.ε {
+                    case ε < anchor.ε:
                         anchor.ε = ε
                         anchor.τ = τ
                         anchor.t = t
-                    } else if ε < CMTimeAbsoluteValue(CMTimeSubtract(τ, χ)) {
+                    case ε < CMTimeAbsoluteValue(CMTimeSubtract(τ, χ)):
                         let dτ = τ - anchor.τ
                         let dt = t - anchor.t
-                        let rate = dτ.seconds / dt.seconds
-                        try set(rate: rate, time: τ, from: t)
-                    } else {
-    //                    let Δτ = τ - χ
+                        let dtSec = dt.seconds
+                        guard dt.isNumeric, dτ.isNumeric, dtSec.isFinite, Swift.abs(dtSec) > 0 else { break }
+                        let newRate = dτ.seconds / dtSec
+                        guard newRate.isFinite else { break }
+                        try set(rate: newRate, time: τ, from: t)
+                    default:
                         let dτ = τ - anchor.τ
                         let dt = t - anchor.t
-                        let rate = dτ.seconds / dt.seconds// + Δτ.seconds * anchor.ε.seconds / ε.seconds
-                        try set(rate: rate)
+                        let dtSec = dt.seconds
+                        guard dt.isNumeric, dτ.isNumeric, dtSec.isFinite, Swift.abs(dtSec) > 0 else { break }
+                        let newRate = dτ.seconds / dtSec
+                        guard newRate.isFinite else { break }
+                        try set(rate: newRate)
                     }
                 }
             }
             $0.addTask {
-                for try await () in socket.send(stream: notify.tick(every: 1, on: queue).map { elapse in
+                for try await () in socket.send(stream: notify.tick(every: interval, on: queue).map { _ in
                     (withUnsafeBytes(of: (sign, base), Array<UInt8>.init), endpoint)
                 }, on: queue) {
-                    
                 }
             }
         }
-	}
+    }
 }

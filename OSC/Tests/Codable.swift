@@ -4,6 +4,7 @@
 //
 //  Created by Kota on 3/31/R7.
 //
+import Foundation
 import Testing
 @testable import OSC
 @Suite
@@ -71,5 +72,37 @@ struct Codable {
 		case.none:
 			Issue.record()
 		}
+	}
+
+	@Test("TimeTag Duration/Date edge cases, Blob+trailing Argument decode, and truncated Packet safety")
+	func timeTagBlobAndTruncatedPacketSafety() {
+		// 1. `.999999999999999999s` must not carry into seconds (`0` seconds, max fraction)
+		let nearOne = TimeTag(duration: Duration(secondsComponent: 0, attosecondsComponent: 999_999_999_999_999_999))
+		#expect((nearOne.rawValue >> 32) == 0)
+		#expect(TimeTag(duration: .seconds(-5)) == .immediately)
+
+		// Pre-1970 NTP date (e.g. 1950) must not trap UInt64 conversion
+		let pre1970 = Date(timeIntervalSince1970: -631_152_000)
+		let tag1950 = TimeTag(date: pre1970)
+		#expect(Swift.abs(Date(tag1950).timeIntervalSince(pre1970)) < 1e-6)
+
+		// 2. Blob followed by Int32 must consume exact blob payload + pad without corrupting trailing arguments
+		let blobPayload = Data([0xDE, 0xAD, 0xBE, 0xEF, 0x42])
+		let msg = Packet.Message(address: "/blob", arguments: [blobPayload, Int32(777)])
+		let encoded: Array<UInt8> = msg.encode()
+		if let decoded = Packet(decode: encoded),
+		   case .Message(let addr, let args) = decoded {
+			#expect(addr == "/blob")
+			#expect(eq(args, [blobPayload, Int32(777)] as [any Argument]))
+		} else {
+			Issue.record("Failed to decode OSC Message containing Blob + trailing Int32")
+		}
+
+		// 3. Every truncated prefix of `encoded` must return `nil` or a valid partial message — never trap!
+		for prefixLen in 0..<encoded.count {
+			_ = Packet(decode: Array(encoded.prefix(prefixLen)))
+		}
+		#expect(Packet(decode: [0x2f, 0x61, 0x00]) == nil) // "/a\0" missing pad byte
+		#expect(Packet(decode: [0x2f, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) == nil) // empty tag without ','
 	}
 }

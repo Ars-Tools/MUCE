@@ -48,12 +48,12 @@ extension RTP.Decoder {
 		AsyncThrowingStream { future in
 			Task<Void, Never> {
 				do {
-					var latest = 0
 					for try await packet in stream.map(RTP.Packet.init(from:)) where packet.synchronization == ssrc {
 						future.yield((packet.timestamp, packet.payload))
 					}
+					future.finish()
 				} catch {
-					
+					future.finish(throwing: error)
 				}
 			}
 		}

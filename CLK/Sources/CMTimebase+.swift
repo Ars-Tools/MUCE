@@ -17,6 +17,7 @@
 @preconcurrency import typealias CoreMedia.NotificationCenter
 @preconcurrency import typealias Dispatch.DispatchQueue
 @preconcurrency import typealias Dispatch.DispatchSource
+import Synchronization
 extension CMTimebase {
 	@inlinable
 	func convert(reference time: CMTime) -> CMTime {
@@ -95,7 +96,7 @@ extension CMTimebase {
 			}
 			source.setEventHandler { [weak source] in
 				guard let source else { return }
-				assert(source.data == 1)
+				assert(source.data >= 1)
 				let time = self.time.quantise(by: period, rounding: .roundTowardNegativeInfinity)
 				let next = CMTimeAdd(time, period)
 				future.yield(time)
@@ -122,52 +123,88 @@ extension CMTimebase {
 extension CMTimebase {
 	@discardableResult
 	public func wait(until time: CMTime, on queue: Optional<DispatchQueue> = .none) async throws -> CMTime {
-		try await withCheckedThrowingContinuation { future in
-			let source = DispatchSource.makeTimerSource(queue: queue)
-			let center = NotificationCenter.default
-			let update = center.addObserver(forName: .CMTimebaseNotificationTimeJumped, object: self, queue: .none) {
-				do {
-					guard source.data == 1,
-						let self = $0.object as?Self,
-						let info = $0.userInfo?[kCMTimebaseNotificationKey_EventTime]as?Dictionary<String, Any>,
-						let value = info["value"]as?CMTimeValue,
-						let timescale = info["timescale"]as?CMTimeScale else { return }
-					switch CMTimeCompare(time, .init(value: value, timescale: timescale)) {
-					case let result where result < 0:
-						try self.setTimerToFireImmediately(source) // strong reference `source`, removeObserver is required
-					case let result where 0 < result:
-						break
-					case let result:
-						assert(result == 0)
-					}
-				} catch {
-					future.resume(throwing: error)
+		let state = Mutex<(resumed: Bool, isSuspended: Bool, isCancelled: Bool)>((false, true, false))
+		let source = DispatchSource.makeTimerSource(queue: queue)
+		let cancelTimerSafely: @Sendable () -> Void = {
+			let shouldCancel = state.withLock { s -> Bool in
+				guard !s.isCancelled else { return false }
+				s.isCancelled = true
+				if s.isSuspended {
+					s.isSuspended = false
+					source.resume()
 				}
+				return true
 			}
-			source.setRegistrationHandler { [weak source] in
-				guard let source else { return }
-				assert(source.data == 0)
-				do {
-					try self.addTimer(source)
-					try self.setTimerNextFireTime(source, fireTime: time)
-				} catch {
-					future.resume(throwing: error)
-					source.cancel()
-				}
-			}
-			source.setEventHandler { [weak source] in
-				guard let source else { return }
-				assert(source.data == 1)
-				future.resume(returning: time)
+			if shouldCancel {
 				source.cancel()
 			}
-			source.setCancelHandler { [weak source] in
-				guard let source else { return }
-				assert(source.data == 0)
-				center.removeObserver(update) // strong reference
-				try?self.removeTimer(source)
+		}
+		return try await withTaskCancellationHandler {
+			try await withCheckedThrowingContinuation { future in
+				let finishOnce: @Sendable (Result<CMTime, any Swift.Error>) -> Void = { outcome in
+					let shouldResume = state.withLock { s -> Bool in
+						guard !s.resumed else { return false }
+						s.resumed = true
+						return true
+					}
+					if shouldResume {
+						future.resume(with: outcome)
+					}
+					cancelTimerSafely()
+				}
+				if Task.isCancelled {
+					finishOnce(.failure(CancellationError()))
+					return
+				}
+				let center = NotificationCenter.default
+				let update = center.addObserver(forName: .CMTimebaseNotificationTimeJumped, object: self, queue: .none) {
+					do {
+						guard source.data >= 1,
+							let self = $0.object as? Self,
+							let info = $0.userInfo?[kCMTimebaseNotificationKey_EventTime] as? Dictionary<String, Any>,
+							let value = info["value"] as? CMTimeValue,
+							let timescale = info["timescale"] as? CMTimeScale else { return }
+						switch CMTimeCompare(time, .init(value: value, timescale: timescale)) {
+						case let result where result < 0:
+							try self.setTimerToFireImmediately(source)
+						case let result where 0 < result:
+							break
+						case let result:
+							assert(result == 0)
+						}
+					} catch {
+						finishOnce(.failure(error))
+					}
+				}
+				source.setRegistrationHandler { [weak source] in
+					guard let source else { return }
+					do {
+						try self.addTimer(source)
+						try self.setTimerNextFireTime(source, fireTime: time)
+					} catch {
+						finishOnce(.failure(error))
+					}
+				}
+				source.setEventHandler { [weak source] in
+					guard let source else { return }
+					assert(source.data >= 1)
+					finishOnce(.success(time))
+				}
+				source.setCancelHandler { [weak source] in
+					center.removeObserver(update)
+					if let source {
+						try? self.removeTimer(source)
+					}
+				}
+				state.withLock { s in
+					if !s.isCancelled && s.isSuspended {
+						s.isSuspended = false
+						source.resume()
+					}
+				}
 			}
-			source.resume()
+		} onCancel: {
+			cancelTimerSafely()
 		}
 	}
 }

@@ -35,6 +35,11 @@ public final class Encoder: Swift.Encoder, UnkeyedEncodingContainer, SingleValue
         withUnsafeBytes(of: value.bigEndian) { bytes.append(contentsOf: $0) }
         count += 1
     }
+    @inlinable@inline(__always)
+    public func writeBytes(_ slice: Array<UInt8>) {
+        bytes.append(contentsOf: slice)
+        count += slice.count
+    }
     @inlinable
     public func unsupported<T>(_ value: T) -> EncodingError {
         .invalidValue(value, .init(codingPath: codingPath, debugDescription: "Unsupported fixed-layout wire value"))

@@ -1,4 +1,5 @@
 import Auxiliary
+import struct Foundation.Data
 import func Darwin.arc4random_buf
 extension AsyncSequence where Self: Sendable, Element == Array<UInt8> {
     /// Pack opaque input elements; never inspect compression or authentication formats.
@@ -232,16 +233,24 @@ extension OrderRecord: Codable {
     init(from decoder: any Swift.Decoder) throws {
         var container = try decoder.unkeyedContainer()
         let magic = try container.decode(UInt32.self)
-        var session = Array<UInt8>(); session.reserveCapacity(16)
-        for _ in 0..<16 { session.append(try container.decode(UInt8.self)) }
+        let session: Array<UInt8>
+        if let binary = decoder as? Auxiliary.Decoder {
+            session = try binary.readBytes(count: 16)
+        } else {
+            session = Array(try container.decode(Data.self))
+        }
         let unit = try container.decode(UInt64.self)
         let size = try container.decode(UInt64.self)
         let index = try container.decode(UInt32.self)
         let flags = try container.decode(UInt32.self)
         let length = try container.decode(UInt32.self)
-        var data = Array<UInt8>()
-        for _ in 0..<length { data.append(try container.decode(UInt8.self)) }
-        guard magic == 0x4653434f, size <= 64 * 1024 * 1024, index < 131_072, flags <= 1,
+        let data: Array<UInt8>
+        if let binary = decoder as? Auxiliary.Decoder {
+            data = try binary.readBytes(count: Int(length))
+        } else {
+            data = Array(try container.decode(Data.self))
+        }
+        guard magic == 0x4653434f, session.count == 16, size <= 64 * 1024 * 1024, index < 131_072, flags <= 1,
               Int(length) == data.count, length > 0 || (size == 0 && index == 0 && flags == 1) else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid ordering record"))
         }
@@ -255,13 +264,21 @@ extension OrderRecord: Codable {
         }
         var container = encoder.unkeyedContainer()
         try container.encode(UInt32(0x4653434f))
-        for byte in session { try container.encode(byte) }
+        if let binary = encoder as? Auxiliary.Encoder {
+            binary.writeBytes(session)
+        } else {
+            try container.encode(Data(session))
+        }
         try container.encode(unit)
         try container.encode(UInt64(size))
         try container.encode(index)
         let flags: UInt32 = switch last { case true: 1; case false: 0 }
         try container.encode(flags)
         try container.encode(length)
-        for byte in data { try container.encode(byte) }
+        if let binary = encoder as? Auxiliary.Encoder {
+            binary.writeBytes(data)
+        } else {
+            try container.encode(Data(data))
+        }
     }
 }

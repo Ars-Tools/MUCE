@@ -13,10 +13,33 @@ import typealias Foundation.POSIXError
 @usableFromInline
 @inline(__always)
 func roundUpToPageSize(_ minimumBytes: Int) -> Int {
-    let page = Swift.max(4096, Int(Darwin.getpagesize()))
+    let page = SystemTopology.pageSize
     let clamped = Swift.max(page, minimumBytes)
     let remainder = clamped % page
     return remainder == 0 ? clamped : clamped + (page - remainder)
+}
+
+public enum SystemTopology {
+    /// Hardware coherence cache-line size in bytes (`128` on Apple Silicon, `64` on x86_64).
+    public static let cacheLineSize: Int = {
+        var value: Int = 0
+        var size = MemoryLayout<Int>.size
+        if sysctlbyname("hw.cachelinesize", &value, &size, nil, 0) == 0,
+           value > 0, value.nonzeroBitCount == 1 {
+            return value
+        }
+        #if arch(arm64)
+        return 128
+        #else
+        return 64
+        #endif
+    }()
+
+    /// Virtual memory page size in bytes (`16384` on Apple Silicon, `4096` on x86_64).
+    public static let pageSize: Int = {
+        let page = Int(Darwin.getpagesize())
+        return page > 0 && page.nonzeroBitCount == 1 ? page : 4096
+    }()
 }
 
 @usableFromInline
@@ -187,9 +210,10 @@ extension Autorelease.Memory {
         }
     }
 
-    /// Maps an existing file copy-on-write (`MAP_PRIVATE`).
+    /// Maps an existing file read-only (`PROT_READ`, `MAP_PRIVATE`), or copy-on-write (`PROT_READ | PROT_WRITE`)
+    /// when `copyOnWrite == true` (falling back to `PROT_READ` if writable private mapping is disallowed).
     @inlinable
-    public convenience init(ro path: String) throws (POSIXError) {
+    public convenience init(ro path: String, copyOnWrite: Bool = false) throws (POSIXError) {
         let descriptor = switch open(path, O_RDONLY) {
         case ..<0:
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
@@ -210,13 +234,18 @@ extension Autorelease.Memory {
             self.init(byteCount: 0, alignment: 64, zeroed: true)
             return
         }
-        switch mmap(.none, capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE, descriptor, 0) {
+        let requestedProt = copyOnWrite ? (PROT_READ | PROT_WRITE) : PROT_READ
+        let mapped: UnsafeMutableRawPointer? = switch mmap(.none, capacity, requestedProt, MAP_PRIVATE, descriptor, 0) {
         case .none, MAP_FAILED:
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM)
+            copyOnWrite ? mmap(.none, capacity, PROT_READ, MAP_PRIVATE, descriptor, 0) : MAP_FAILED
         case .some(let ptr):
-            self.init(start: ptr, count: capacity) { addr, len in
-                _ = munmap(addr, len)
-            }
+            ptr
+        }
+        guard let ptr = mapped, ptr != MAP_FAILED else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM)
+        }
+        self.init(start: ptr, count: capacity) { addr, len in
+            _ = munmap(addr, len)
         }
     }
 

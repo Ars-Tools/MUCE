@@ -118,10 +118,10 @@ extension RTP.Packet {
 			.none
 		}
 		payload = if status.contains(.Padding) {
-			switch cursor.suffix(1).first {
-			case.some(let value):
-				.init(cursor.dropLast(.init(value)))
-			case.none:
+			switch cursor.suffix(1).first.map(Int.init) {
+			case .some(let padLen) where padLen >= 1 && padLen <= cursor.count:
+				.init(cursor.dropLast(padLen))
+			default:
 				throw.padding
 			}
 		} else {
@@ -134,67 +134,33 @@ extension RTP.Packet {
 		repeatElement(value, count: count) + [.init(truncatingIfNeeded: count + 1)]
 	}
 	public func encode(alignment: Int = 4) -> Array<UInt8> {
-		if let extensions, ( extensions.payload.count + payload.count ) % alignment == .zero {
-			([
-				[
-					Status(version: 2).union([.init(channel: contributions.count), .Extension]).rawValue,
-					type.rawValue
-				],
-				withUnsafeBytes(of: sequence.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: timestamp.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: synchronization.bigEndian, Array<UInt8>.init),
-				contributions.flatMap {
-					withUnsafeBytes(of: $0, Array<UInt8>.init)
-				},
-				extensions.encode(),
-				payload,
-			] as Array<Array<UInt8>>).flatMap(\.self)
-		} else if let extensions {
-			([
-				[
-					Status(version: 2).union([.init(channel: contributions.count), .Extension, .Padding]).rawValue,
-					type.rawValue
-				],
-				withUnsafeBytes(of: sequence.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: timestamp.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: synchronization.bigEndian, Array<UInt8>.init),
-				contributions.flatMap {
-					withUnsafeBytes(of: $0, Array<UInt8>.init)
-				},
-				extensions.encode(),
-				payload,
-				padding(count: alignment - ( extensions.payload.count + payload.count ) % alignment - 1)
-			] as Array<Array<UInt8>>).flatMap(\.self)
-		} else if payload.count % alignment == .zero {
-			([
-				[
-					Status(version: 2).union([.init(channel: contributions.count)]).rawValue,
-					type.rawValue
-				],
-				withUnsafeBytes(of: sequence.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: timestamp.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: synchronization.bigEndian, Array<UInt8>.init),
-				contributions.flatMap {
-					withUnsafeBytes(of: $0, Array<UInt8>.init)
-				},
-				payload
-			] as Array<Array<UInt8>>).flatMap(\.self)
-		} else {
-			([
-				[
-					Status(version: 2).union([.init(channel: contributions.count), .Padding]).rawValue,
-					type.rawValue
-				],
-				withUnsafeBytes(of: sequence.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: timestamp.bigEndian, Array<UInt8>.init),
-				withUnsafeBytes(of: synchronization.bigEndian, Array<UInt8>.init),
-				contributions.flatMap {
-					withUnsafeBytes(of: $0, Array<UInt8>.init)
-				},
-				payload,
-				padding(count: alignment - payload.count % alignment - 1)
-			] as Array<Array<UInt8>>).flatMap(\.self)
+		let safeAlignment = Swift.max(1, alignment)
+		let bodyLength = (extensions?.payload.count ?? 0) + payload.count
+		let needsPadding = bodyLength % safeAlignment != .zero
+		var flags = Status(version: 2).union([.init(channel: contributions.count)])
+		if extensions != nil {
+			flags.insert(.Extension)
 		}
+		if needsPadding {
+			flags.insert(.Padding)
+		}
+		var chunks: Array<Array<UInt8>> = [
+			[flags.rawValue, type.rawValue],
+			withUnsafeBytes(of: sequence.bigEndian, Array<UInt8>.init),
+			withUnsafeBytes(of: timestamp.bigEndian, Array<UInt8>.init),
+			withUnsafeBytes(of: synchronization.bigEndian, Array<UInt8>.init),
+			contributions.flatMap {
+				withUnsafeBytes(of: $0, Array<UInt8>.init)
+			},
+		]
+		if let extensions {
+			chunks.append(extensions.encode())
+		}
+		chunks.append(payload)
+		if needsPadding {
+			chunks.append(padding(count: safeAlignment - bodyLength % safeAlignment - 1))
+		}
+		return chunks.flatMap(\.self)
 	}
 }
 extension RTP.Packet: Hashable {
@@ -312,16 +278,23 @@ extension RTP.Packet {
 	public struct Extension: Sendable, Hashable {
 		@usableFromInline let profile: UInt16
 		@usableFromInline let payload: Array<UInt8>
+
+		public init(profile: UInt16, payload: Array<UInt8>) {
+			let pad = (4 - payload.count % 4) % 4
+			self.profile = profile
+			self.payload = pad == 0 ? payload : payload + repeatElement(0, count: pad)
+		}
 	}
 }
 extension RTP.Packet.Extension {
     @inlinable
 	init?<T>(parse: inout T) where T: Collection, T.SubSequence == T, T.Element == UInt8 {
-		guard let head = parse.popElement() as Optional<UInt16> else {
+		guard let rawProfile = (parse.popElement() as Optional<UInt16>).map(UInt16.init(bigEndian:)) else {
 			return nil
 		}
-		profile = head
-		guard let size = parse.popElement().map(UInt16.init(bigEndian:)).flatMap(Int.init(exactly:)), let body = parse.popPayload(count: size) else {
+		profile = rawProfile
+		guard let wordCount = (parse.popElement() as Optional<UInt16>).map(UInt16.init(bigEndian:)).flatMap(Int.init(exactly:)),
+			  let body = parse.popPayload(count: wordCount * 4) else {
 			return nil
 		}
 		payload = .init(body)
@@ -330,8 +303,11 @@ extension RTP.Packet.Extension {
 extension RTP.Packet.Extension {
     @inlinable
 	func encode() -> Array<UInt8> {
-		withUnsafeBytes(of: profile, Array<UInt8>.init) +
-		withUnsafeBytes(of: UInt16(truncatingIfNeeded: payload.count).bigEndian, Array<UInt8>.init) +
-		payload
+		let words = UInt16(truncatingIfNeeded: (payload.count + 3) / 4)
+		let pad = (4 - payload.count % 4) % 4
+		return withUnsafeBytes(of: profile.bigEndian, Array<UInt8>.init) +
+			withUnsafeBytes(of: words.bigEndian, Array<UInt8>.init) +
+			payload +
+			repeatElement(0, count: pad)
 	}
 }

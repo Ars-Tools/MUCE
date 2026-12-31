@@ -53,4 +53,23 @@ struct CMTimeTests {
 	func quantDefault(target: CMTime, source: Float64, resolution: CMTime, algorithm: CMTimeRoundingMethod) {
 		#expect(target == CMTime(floatLiteral: source).quantise(by: resolution, rounding: algorithm))
 	}
+
+	@Test("Duration <-> CMTime handles 44.1 kHz audio timescales, negative CMTime, and sub-ns Duration without overflow")
+	func durationRoundTrip44k1AndSubNanosecond() {
+		// 44.1 kHz with fraction >= 923 previously overflowed Int64 (`fraction * 10^16 > Int64.max`)
+		let audio44k1 = CMTime(value: 44_100 * 3 + 22_050, timescale: 44_100)
+		let dur = Duration(audio44k1)
+		#expect(dur == .milliseconds(3_500))
+
+		let negAudio = CMTime(value: -22_050, timescale: 44_100)
+		let negDur = Duration(negAudio)
+		#expect(negDur == .milliseconds(-500))
+
+		// Sub-nanosecond Duration (`1 attosecond` & `0.333333333333333333s`) must not trap Int32 timescale
+		let tiny = CMTime(duration: Duration(secondsComponent: 0, attosecondsComponent: 1))
+		#expect(tiny.isNumeric)
+		let third = CMTime(duration: Duration(secondsComponent: 0, attosecondsComponent: 333_333_333_333_333_333))
+		#expect(third.isNumeric)
+		#expect(Swift.abs(third.seconds - (1.0 / 3.0)) < 1e-8)
+	}
 }

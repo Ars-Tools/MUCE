@@ -48,6 +48,16 @@ public final class Decoder: Swift.Decoder, UnkeyedDecodingContainer, SingleValue
         currentIndex += 1
         return value
     }
+    @inlinable@inline(__always)
+    public func readBytes(count width: Int) throws -> Array<UInt8> {
+        guard width >= 0, width <= bytes.count else {
+            throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Truncated wire byte slice"))
+        }
+        let slice = Array<UInt8>(bytes.prefix(width))
+        bytes.removeFirst(width)
+        currentIndex += width
+        return slice
+    }
     @inlinable
     public func decodeNil() -> Bool {
         false

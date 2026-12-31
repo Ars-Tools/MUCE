@@ -7,7 +7,7 @@
 import func Darwin.socket
 import func Darwin.close
 import func Darwin.shutdown
-import func Darwin.bindresvport_sa
+import func Darwin.bind
 import func Darwin.sendto
 import func Darwin.recvfrom
 import let Darwin.errno
@@ -21,6 +21,7 @@ import let Darwin.IP_MULTICAST_TTL
 import let Darwin.IPV6_JOIN_GROUP
 import let Darwin.IPV6_LEAVE_GROUP
 import let Darwin.IPV6_MULTICAST_HOPS
+import enum Darwin.POSIXErrorCode
 import typealias Darwin.in_addr
 import typealias Darwin.in6_addr
 import typealias Darwin.timeval
@@ -79,9 +80,11 @@ extension Udp.Socket {
 	@inlinable
 	@discardableResult
 	public func bind(on endpoint: Endpoint) -> Result<(), NWError> {
-		withUnsafeBytes(of: endpoint) { bindresvport_sa(handle, .init(mutating: $0.assumingMemoryBound(to: sockaddr.self).baseAddress)) } == 0 ?
+		withUnsafeBytes(of: endpoint) {
+			Darwin.bind(handle, $0.assumingMemoryBound(to: sockaddr.self).baseAddress, socklen_t($0.count))
+		} == 0 ?
 			.success(()) :
-			.failure(.posix(.init(rawValue: errno).unsafelyUnwrapped))
+			.failure(.posix(POSIXErrorCode(rawValue: errno) ?? .EADDRNOTAVAIL))
 	}
 	public func bind(on endpoint: Endpoint) throws(NWError) {
 		try bind(on: endpoint).get()
@@ -143,17 +146,23 @@ extension Udp.Socket {
 			memory.storeBytes(of: socklen_t(MemoryLayout<Endpoint>.size),
 							  toByteOffset: MemoryLayout<Endpoint>.stride,
 							  as: socklen_t.self)
-			let data = Array<UInt8>(unsafeUninitializedCapacity: count) {
-				$1 = recvfrom(handle, $0.baseAddress, $0.count, 0,
-							  memory.assumingMemoryBound(to: sockaddr.self).baseAddress,
-							  memory.dropFirst(MemoryLayout<Endpoint>.stride).assumingMemoryBound(to: socklen_t.self).baseAddress)
+			var recvErrno: Int32 = 0
+			var failed = false
+			let data = Array<UInt8>(unsafeUninitializedCapacity: Swift.max(0, count)) {
+				let n = recvfrom(handle, $0.baseAddress, $0.count, 0,
+								 memory.assumingMemoryBound(to: sockaddr.self).baseAddress,
+								 memory.dropFirst(MemoryLayout<Endpoint>.stride).assumingMemoryBound(to: socklen_t.self).baseAddress)
+				if n < 0 {
+					recvErrno = errno
+					failed = true
+					$1 = 0
+				} else {
+					$1 = n
+				}
 			}
-			return switch data.count {
-			case ..<0:
-				.failure(.posix(.init(rawValue: errno).unsafelyUnwrapped))
-			default:
-				.success((data, memory.load(as: Endpoint.self)))
-			}
+			return failed
+				? .failure(.posix(POSIXErrorCode(rawValue: recvErrno) ?? .EIO))
+				: .success((data, memory.load(as: Endpoint.self)))
 		}
 	}
 	public func recv(count: Int) throws(NWError) -> (Array<UInt8>, Endpoint) {

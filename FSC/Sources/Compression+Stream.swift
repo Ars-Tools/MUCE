@@ -1,4 +1,5 @@
 import Compression
+import struct Foundation.Data
 import Auxiliary
 public enum Codec: UInt32, Sendable {
     case lz4 = 0x4c5a3400
@@ -209,8 +210,12 @@ extension CompressionRecord: Codable {
         let size = try container.decode(UInt64.self)
         let flags = try container.decode(UInt32.self)
         let length = try container.decode(UInt32.self)
-        var data = Array<UInt8>()
-        for _ in 0..<length { data.append(try container.decode(UInt8.self)) }
+        let data: Array<UInt8>
+        if let binary = decoder as? Auxiliary.Decoder {
+            data = try binary.readBytes(count: Int(length))
+        } else {
+            data = Array(try container.decode(Data.self))
+        }
         guard magic == 0x46534343, case .some(let codec) = Codec(rawValue: code),
               size <= 64 * 1024 * 1024, flags <= 1, Int(length) == data.count else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid compression record"))
@@ -231,7 +236,11 @@ extension CompressionRecord: Codable {
         let flags: UInt32 = switch last { case true: 1; case false: 0 }
         try container.encode(flags)
         try container.encode(length)
-        for byte in data { try container.encode(byte) }
+        if let binary = encoder as? Auxiliary.Encoder {
+            binary.writeBytes(data)
+        } else {
+            try container.encode(Data(data))
+        }
     }
 }
 @usableFromInline

@@ -20,11 +20,14 @@ extension RTPC.Packet {
 	}
 }
 extension RTPC.Packet {
-	public init(from raw: some Collection<UInt8>) {
-		fatalError()
+	public enum Error: Swift.Error, Sendable {
+		case unsupported
 	}
-	public func encode() -> Array<UInt8> {
-		fatalError()
+	public init(from raw: some Collection<UInt8>) throws (Error) {
+		throw .unsupported
+	}
+	public func encode() throws (Error) -> Array<UInt8> {
+		throw .unsupported
 	}
 }
 extension RTPC.Packet.Status {

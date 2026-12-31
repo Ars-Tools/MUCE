@@ -6,7 +6,7 @@
 //
 import func Darwin.socket
 import func Darwin.close
-import func Darwin.bindresvport_sa
+import func Darwin.bind
 import func Darwin.listen
 import func Darwin.accept
 import func Darwin.connect
@@ -23,6 +23,7 @@ import let Darwin.IPPROTO_TCP
 import let Darwin.SHUT_RD
 import let Darwin.SHUT_WR
 import let Darwin.SHUT_RDWR
+import enum Darwin.POSIXErrorCode
 import typealias Darwin.sockaddr
 import typealias Darwin.socklen_t
 import typealias Network.NWError
@@ -89,78 +90,93 @@ extension Tcp.Socket {
 	}
 	public func send(stream: some AsyncSequence<some RangeReplaceableCollection<UInt8> & Sendable, any Error> & Sendable, on queue: Optional<DispatchQueue> = .none) -> some AsyncSequence<Void, any Error> & Sendable {
 		AsyncThrowingStream { future in
-			let buffer = Mutex<ArraySlice<UInt8>>(.init())
+			let state = Mutex<(buffer: ArraySlice<UInt8>, isSuspended: Bool, isCancelled: Bool, upstreamFinished: Bool)>((.init(), true, false, false))
 			let source = DispatchSource.makeWriteSource(fileDescriptor: handle, queue: queue)
-			let cancel = DispatchSemaphore(value: 0)
-			future.onTermination = {
-				switch $0 {
-				case.cancelled:
-					break
-				case.finished:
-					break
-				@unknown default:
-					break
-				}
-				buffer.withLock {
-					if !source.isCancelled {
-						source.cancel()
+			let cancelSource: @Sendable () -> Void = {
+				let shouldCancel = state.withLock { s -> Bool in
+					guard !s.isCancelled else { return false }
+					s.isCancelled = true
+					s.buffer.removeAll()
+					if s.isSuspended {
+						s.isSuspended = false
+						source.resume()
 					}
-					$0.removeAll()
+					return true
 				}
-				cancel.wait() // avoid bug
+				if shouldCancel {
+					source.cancel()
+				}
+			}
+			future.onTermination = { _ in
+				cancelSource()
 			}
 			source.setEventHandler(flags: .barrier) { [weak source] in
-				buffer.withLock {
-					guard let source, 0 < source.data else { return }
-					switch $0.isEmpty {
+				var finishAfterUnlock = false
+				var failureAfterUnlock: Optional<any Error> = .none
+				state.withLock { s in
+					guard let source, !s.isCancelled, 0 < source.data else { return }
+					switch s.buffer.isEmpty {
 					case true:
-						source.suspend()
+						switch (s.upstreamFinished, s.isSuspended) {
+						case (true, _):
+							finishAfterUnlock = true
+						case (false, false):
+							s.isSuspended = true
+							source.suspend()
+						case (false, true):
+							break
+						}
 					case false:
 						do {
-							try $0.removeFirst($0.prefix(.init(source.data)).withUnsafeBufferPointer(self.send(data:)))
+							let written = try s.buffer.prefix(Int(source.data)).withUnsafeBufferPointer(self.send(data:))
+							s.buffer.removeFirst(written)
 							future.yield()
+							if s.buffer.isEmpty && s.upstreamFinished {
+								finishAfterUnlock = true
+							}
 						} catch {
-							future.finish(throwing: error)
+							failureAfterUnlock = .some(error)
 						}
 					}
 				}
-			}
-			source.setCancelHandler(flags: .barrier) { [weak source] in
-				buffer.withLock {
-					guard let source else { return }
-					source.resume() // avoid bug
-					$0.removeAll()
+				switch (failureAfterUnlock, finishAfterUnlock) {
+				case (.some(let err), _):
+					future.finish(throwing: err)
+				case (.none, true):
+					future.finish()
+				case (.none, false):
+					break
 				}
-				cancel.signal()
+			}
+			source.setCancelHandler(flags: .barrier) { [self] in
+				_ = self
+				state.withLock { s in
+					s.buffer.removeAll()
+				}
 			}
 			Task {
 				do {
 					for try await packet in stream where [!packet.isEmpty, !Task.isCancelled].allSatisfy(\.self) {
-						buffer.withLock {
-							$0.append(contentsOf: packet)
-							if !source.isCancelled {
+						state.withLock { s in
+							guard !s.isCancelled else { return }
+							s.buffer.append(contentsOf: packet)
+							if s.isSuspended {
+								s.isSuspended = false
 								source.resume()
 							}
 						}
 					}
-					future.finish()
+					let finishImmediately = state.withLock { s -> Bool in
+						s.upstreamFinished = true
+						return s.buffer.isEmpty || s.isCancelled
+					}
+					if finishImmediately {
+						future.finish()
+					}
 				} catch {
 					future.finish(throwing: error)
 				}
 			}
-//			Task {
-//				do {
-//					for try await var packet in stream {
-//						while !packet.isEmpty {
-//							try packet.removeFirst(packet.withContiguousStorageIfAvailable(send(data:)) ?? send(data: Array(packet)))
-//						}
-//						future.yield()
-//					}
-//					future.finish()
-//				} catch {
-//					future.finish(throwing: error)
-//				}
-//			}
 		}
 	}
 }
@@ -168,15 +184,21 @@ extension Tcp.Socket {
 	@_disfavoredOverload
 	@inlinable
 	public func recv(count: Int) -> Result<Array<UInt8>, NWError> {
-		let data = Array<UInt8>(unsafeUninitializedCapacity: count) {
-			$1 = Darwin.recv(handle, $0.baseAddress, $0.count, 0)
+		var recvErrno: Int32 = 0
+		var failed = false
+		let data = Array<UInt8>(unsafeUninitializedCapacity: Swift.max(0, count)) {
+			let n = Darwin.recv(handle, $0.baseAddress, $0.count, 0)
+			if n < 0 {
+				recvErrno = errno
+				failed = true
+				$1 = 0
+			} else {
+				$1 = n
+			}
 		}
-		return switch data.count {
-		case ..<0:
-			.failure(.posix(.init(rawValue: errno).unsafelyUnwrapped))
-		default:
-			.success(data)
-		}
+		return failed
+			? .failure(.posix(POSIXErrorCode(rawValue: recvErrno) ?? .EIO))
+			: .success(data)
 	}
 	public func recv(count: Int) throws(NWError) -> Array<UInt8> {
 		try recv(count: count).get()
@@ -237,7 +259,7 @@ extension Tcp {
 extension Tcp {
 	private static func bind(_ descriptor: Int32, _ endpoint: some IPEndpoint) -> Int32 {
 		withUnsafeBytes(of: endpoint) {
-			Darwin.bindresvport_sa(descriptor, .init(mutating: $0.assumingMemoryBound(to: sockaddr.self).baseAddress))
+			Darwin.bind(descriptor, $0.assumingMemoryBound(to: sockaddr.self).baseAddress, socklen_t($0.count))
 		}
 	}
 	public static func Incoming<Endpoint: IPEndpoint>(on endpoint: Endpoint, with queue: Optional<DispatchQueue> = .none, listen count: Int32 = SOMAXCONN) -> some AsyncSequence<(Socket<Endpoint>, Endpoint), any Error> & Sendable {
