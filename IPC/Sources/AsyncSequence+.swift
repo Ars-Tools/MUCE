@@ -22,7 +22,7 @@ extension AsyncSequence where Element == Void {
 }
 
 @usableFromInline
-final class BroadcastAsyncHub<Source: AsyncSequence & Sendable>: @unchecked Sendable {
+final class BroadcastAsyncHub<Source: AsyncSequence & Sendable>: Sendable {
 	private struct Box: @unchecked Sendable {
 		let value: Source.Element
 	}
@@ -31,15 +31,14 @@ final class BroadcastAsyncHub<Source: AsyncSequence & Sendable>: @unchecked Send
 		var terminalError: (any Error)? = nil
 		var isFinished: Bool = false
 		var continuations: [(id: UInt64, cont: AsyncThrowingStream<Box, any Error>.Continuation)] = []
+		var pumpTask: Task<Void, Never>? = nil
 	}
 
-	private let lock = NSLock()
-	private var state = State()
-	private var pumpTask: Task<Void, Never>?
+	private let state = Mutex(State())
 
 	@usableFromInline
 	init(source: Source) {
-		self.pumpTask = Task { [weak self] in
+		let task = Task { [weak self] in
 			do {
 				for try await value in source {
 					guard let self else { break }
@@ -50,33 +49,33 @@ final class BroadcastAsyncHub<Source: AsyncSequence & Sendable>: @unchecked Send
 				self?.complete(error: error)
 			}
 		}
+		state.withLock { $0.pumpTask = task }
 	}
 
 	deinit {
-		pumpTask?.cancel()
+		let task = state.withLock { $0.pumpTask }
+		task?.cancel()
 	}
 
 	private func emit(_ value: Source.Element) {
 		let boxed = Box(value: value)
-		lock.lock()
-		let targets = state.isFinished ? [] : state.continuations.map(\.cont)
-		lock.unlock()
+		let targets = state.withLock { s in
+			s.isFinished ? [] : s.continuations.map(\.cont)
+		}
 		for cont in targets {
 			cont.yield(boxed)
 		}
 	}
 
 	private func complete(error: (any Error)?) {
-		lock.lock()
-		guard !state.isFinished else {
-			lock.unlock()
-			return
+		let targets: [AsyncThrowingStream<Box, any Error>.Continuation] = state.withLock { s in
+			guard !s.isFinished else { return [] }
+			s.isFinished = true
+			s.terminalError = error
+			let copy = s.continuations.map(\.cont)
+			s.continuations.removeAll()
+			return copy
 		}
-		state.isFinished = true
-		state.terminalError = error
-		let targets = state.continuations.map(\.cont)
-		state.continuations.removeAll()
-		lock.unlock()
 		for cont in targets {
 			if let error {
 				cont.finish(throwing: error)
@@ -89,31 +88,32 @@ final class BroadcastAsyncHub<Source: AsyncSequence & Sendable>: @unchecked Send
 	@usableFromInline
 	func makeStream() -> AsyncThrowingStream<Source.Element, any Error> {
 		let raw = AsyncThrowingStream<Box, any Error> { continuation in
-			lock.lock()
-			if state.isFinished {
-				let err = state.terminalError
-				lock.unlock()
-				if let err {
+			let finishedResult: (finished: Bool, error: (any Error)?, id: UInt64) = state.withLock { s in
+				if s.isFinished {
+					return (true, s.terminalError, 0)
+				}
+				let id = s.nextID
+				s.nextID &+= 1
+				s.continuations.append((id: id, cont: continuation))
+				return (false, nil, id)
+			}
+			if finishedResult.finished {
+				if let err = finishedResult.error {
 					continuation.finish(throwing: err)
 				} else {
 					continuation.finish()
 				}
 				return
 			}
-			let id = state.nextID
-			state.nextID &+= 1
-			state.continuations.append((id: id, cont: continuation))
-			lock.unlock()
+			let id = finishedResult.id
 
 			continuation.onTermination = { [weak self] _ in
 				guard let self else { return }
-				self.lock.lock()
-				self.state.continuations.removeAll { $0.id == id }
-				let empty = self.state.continuations.isEmpty
-				self.lock.unlock()
-				if empty {
-					self.pumpTask?.cancel()
+				let taskToCancel = self.state.withLock { s -> Task<Void, Never>? in
+					s.continuations.removeAll { $0.id == id }
+					return s.continuations.isEmpty ? s.pumpTask : nil
 				}
+				taskToCancel?.cancel()
 			}
 		}
 		return AsyncThrowingStream { out in
@@ -134,8 +134,6 @@ final class BroadcastAsyncHub<Source: AsyncSequence & Sendable>: @unchecked Send
 		}
 	}
 }
-
-import class Foundation.NSLock
 
 public struct BroadcastAsyncSequence<Source: AsyncSequence & Sendable>: AsyncSequence, Sendable {
 	public typealias Element = Source.Element
