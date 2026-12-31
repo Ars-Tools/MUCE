@@ -12,6 +12,20 @@ public protocol CancellableToken: AnyObject, Sendable {
     func cancel()
 }
 
+/// Internal subscriber entry stored inside COW `[SubscriberSlot<Element>]` arrays
+/// so `send` / broadcast takes an `O(1)` refcount snapshot without heap allocation.
+@usableFromInline
+struct SubscriberSlot<Element: Sendable>: Sendable {
+    @usableFromInline let id: UInt64
+    @usableFromInline let yield: @Sendable (Element) -> Void
+
+    @inlinable
+    init(id: UInt64, yield: @escaping @Sendable (Element) -> Void) {
+        self.id = id
+        self.yield = yield
+    }
+}
+
 /// Zero-allocation singleton token returned by synchronous one-shot or empty signals.
 public final class EmptySubscriptionToken: CancellableToken {
     public static let shared = EmptySubscriptionToken()

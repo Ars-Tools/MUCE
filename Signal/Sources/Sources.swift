@@ -62,27 +62,27 @@ extension Sequence where Self: Sendable, Element: Sendable {
     }
 }
 
-/// Thread-safe, zero-backpressure multicast event emitter (replaces `Combine.PassthroughSubject<Element, Never>`).
-/// Safe to share across polyphonic voice instances, UI controls, MIDI/OSC routers, and DSP triggers.
+/// Thread-safe, zero-backpressure multicast event emitter.
+/// Uses a COW `[SubscriberSlot]` snapshot so `send(_:)` performs zero heap allocation in steady state.
 public final class Relay<Element: Sendable>: Signal {
     private struct State {
         var nextID: UInt64 = 1
         var isFinished: Bool = false
-        var subscribers: [(id: UInt64, yield: @Sendable (Element) -> Void)] = []
+        var subscribers: [SubscriberSlot<Element>] = []
     }
 
     private let state = Mutex(State())
 
     public init() {}
 
-    /// Broadcast `element` synchronously to all active subscribers in registration order.
+    /// Broadcast `element` synchronously to all active subscribers in registration order without per-send array allocation.
     public func send(_ element: Element) {
-        let targets = state.withLock { s -> [@Sendable (Element) -> Void] in
+        let snapshot = state.withLock { s -> [SubscriberSlot<Element>] in
             guard !s.isFinished else { return [] }
-            return s.subscribers.map(\.yield)
+            return s.subscribers
         }
-        for listener in targets {
-            listener(element)
+        for sub in snapshot {
+            sub.yield(element)
         }
     }
 
@@ -90,7 +90,7 @@ public final class Relay<Element: Sendable>: Signal {
     public func finish() {
         state.withLock { s in
             s.isFinished = true
-            s.subscribers.removeAll()
+            s.subscribers = []
         }
     }
 
@@ -100,12 +100,12 @@ public final class Relay<Element: Sendable>: Signal {
 
     @discardableResult
     public func subscribe(_ yield: @escaping @Sendable (Element) -> Void) -> any CancellableToken {
-        let assignedID: UInt64? = state.withLock { s in
-            guard !s.isFinished else { return nil }
+        let assignedID: Optional<UInt64> = state.withLock { s in
+            guard !s.isFinished else { return .none }
             let id = s.nextID
             s.nextID &+= 1
-            s.subscribers.append((id: id, yield: yield))
-            return id
+            s.subscribers.append(SubscriberSlot(id: id, yield: yield))
+            return .some(id)
         }
         guard let id = assignedID else {
             return EmptySubscriptionToken.shared
@@ -118,14 +118,14 @@ public final class Relay<Element: Sendable>: Signal {
     }
 }
 
-/// Thread-safe multicast observable value box (replaces `Combine.CurrentValueSubject<Element, Never>`).
+/// Thread-safe multicast observable value box.
 /// Synchronously delivers its current `value` inside `subscribe(_:)` before returning, guaranteeing
-/// Sample-0 readiness for newly spawned DSP render closures, then multicasts all subsequent updates.
+/// Sample-0 readiness for newly spawned DSP render closures, then multicasts updates via COW snapshots.
 public final class Property<Element: Sendable>: Signal {
     private struct State {
         var current: Element
         var nextID: UInt64 = 1
-        var subscribers: [(id: UInt64, yield: @Sendable (Element) -> Void)] = []
+        var subscribers: [SubscriberSlot<Element>] = []
     }
 
     private let state: Mutex<State>
@@ -144,26 +144,30 @@ public final class Property<Element: Sendable>: Signal {
         }
     }
 
-    /// Store `newValue` and broadcast synchronously to all active subscribers.
+    public var subscriberCount: Int {
+        state.withLock { $0.subscribers.count }
+    }
+
+    /// Store `newValue` and broadcast synchronously to all active subscribers without per-send array allocation.
     public func send(_ newValue: Element) {
-        let targets = state.withLock { s -> [@Sendable (Element) -> Void] in
+        let snapshot = state.withLock { s -> [SubscriberSlot<Element>] in
             s.current = newValue
-            return s.subscribers.map(\.yield)
+            return s.subscribers
         }
-        for listener in targets {
-            listener(newValue)
+        for sub in snapshot {
+            sub.yield(newValue)
         }
     }
 
     /// Atomically mutate the stored value and broadcast the resulting value.
     @discardableResult
     public func modify(_ body: (inout Element) -> Void) -> Element {
-        let (updated, targets) = state.withLock { s -> (Element, [@Sendable (Element) -> Void]) in
+        let (updated, snapshot) = state.withLock { s -> (Element, [SubscriberSlot<Element>]) in
             body(&s.current)
-            return (s.current, s.subscribers.map(\.yield))
+            return (s.current, s.subscribers)
         }
-        for listener in targets {
-            listener(updated)
+        for sub in snapshot {
+            sub.yield(updated)
         }
         return updated
     }
@@ -173,7 +177,7 @@ public final class Property<Element: Sendable>: Signal {
         let (initial, id) = state.withLock { s -> (Element, UInt64) in
             let id = s.nextID
             s.nextID &+= 1
-            s.subscribers.append((id: id, yield: yield))
+            s.subscribers.append(SubscriberSlot(id: id, yield: yield))
             return (s.current, id)
         }
         yield(initial)

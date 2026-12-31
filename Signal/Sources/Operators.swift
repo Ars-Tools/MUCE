@@ -1,6 +1,6 @@
 //
 //  Operators.swift
-//  MUCE.Signal — Stateless Symbolic Combinators with Per-Instance Subscription State
+//  MUCE.Signal — Stateless Symbolic Combinators, Ref-Counted Share & Multi-Input CombineLatest / Merge
 //
 
 import Synchronization
@@ -259,7 +259,149 @@ public struct SwitchLatestSignal<Upstream: Signal, Inner: Signal>: Signal {
     }
 }
 
-// MARK: - Merge & CombineLatest
+// MARK: - Ref-Counted `0 <-> N` Multicast Share (`SharedSignal`)
+
+@usableFromInline
+final class SharedBroadcastHub<Upstream: Signal>: Sendable {
+    @usableFromInline typealias Element = Upstream.Element
+
+    private struct State {
+        var nextID: UInt64 = 1
+        var generation: UInt64 = 0
+        var subscribers: [SubscriberSlot<Element>] = []
+        var upstreamToken: Optional<any CancellableToken> = .none
+        var latest: Optional<Element> = .none
+        var emittedInGeneration: Bool = false
+    }
+
+    private let upstream: Upstream
+    private let replay: Bool
+    private let state = Mutex(State())
+
+    @usableFromInline
+    init(upstream: Upstream, replay: Bool) {
+        self.upstream = upstream
+        self.replay = replay
+    }
+
+    deinit {
+        let token = state.withLock { $0.upstreamToken }
+        token?.cancel()
+    }
+
+    @usableFromInline
+    var subscriberCount: Int {
+        state.withLock { $0.subscribers.count }
+    }
+
+    @usableFromInline
+    func subscribe(_ yield: @escaping @Sendable (Element) -> Void) -> any CancellableToken {
+        let registration = state.withLock { s -> (
+            id: UInt64,
+            startGen: Optional<UInt64>,
+            cachedForJoiner: Optional<Element>,
+            priorSeed: Optional<Element>
+        ) in
+            let id = s.nextID
+            s.nextID &+= 1
+            let wasEmpty = s.subscribers.isEmpty
+            s.subscribers.append(SubscriberSlot(id: id, yield: yield))
+            if wasEmpty {
+                s.generation &+= 1
+                s.emittedInGeneration = false
+                return (id, .some(s.generation), .none, replay ? s.latest : .none)
+            }
+            return (id, .none, replay ? s.latest : .none, .none)
+        }
+
+        let token = SubscriptionToken { [weak self] in
+            self?.unsubscribe(id: registration.id)
+        }
+
+        switch registration.startGen {
+        case .some(let gen):
+            let upToken = upstream.subscribe { [weak self] element in
+                self?.broadcast(element, generation: gen)
+            }
+            let (orphanToken, fallbackSeed) = state.withLock { s -> (Optional<any CancellableToken>, Optional<Element>) in
+                guard s.generation == gen, !s.subscribers.isEmpty else {
+                    return (.some(upToken), .none)
+                }
+                s.upstreamToken = .some(upToken)
+                let seed: Optional<Element> = (!s.emittedInGeneration && replay) ? registration.priorSeed : .none
+                return (.none, seed)
+            }
+            orphanToken?.cancel()
+            if let fallbackSeed {
+                yield(fallbackSeed)
+            }
+        case .none:
+            if let cached = registration.cachedForJoiner {
+                yield(cached)
+            }
+        }
+
+        return token
+    }
+
+    private func broadcast(_ element: Element, generation: UInt64) {
+        let snapshot = state.withLock { s -> Optional<[SubscriberSlot<Element>]> in
+            guard s.generation == generation, !s.subscribers.isEmpty else {
+                return .none
+            }
+            if replay {
+                s.latest = .some(element)
+            }
+            s.emittedInGeneration = true
+            return .some(s.subscribers)
+        }
+        guard let snapshot else { return }
+        for sub in snapshot {
+            sub.yield(element)
+        }
+    }
+
+    private func unsubscribe(id: UInt64) {
+        let tokenToCancel = state.withLock { s -> Optional<any CancellableToken> in
+            s.subscribers.removeAll { $0.id == id }
+            guard s.subscribers.isEmpty else { return .none }
+            s.generation &+= 1
+            s.emittedInGeneration = false
+            let token = s.upstreamToken
+            s.upstreamToken = .none
+            return token
+        }
+        tokenToCancel?.cancel()
+    }
+}
+
+/// Multicast wrapper sharing a single ref-counted (`0 <-> N`) subscription to `Upstream` across all subscribers.
+/// When `replay` is `true`, late/re-joining subscribers synchronously receive the latest cached value inside `subscribe(_:)`.
+public struct SharedSignal<Upstream: Signal>: Signal {
+    public typealias Element = Upstream.Element
+    public let upstream: Upstream
+    public let replay: Bool
+    @usableFromInline let hub: SharedBroadcastHub<Upstream>
+
+    @inlinable
+    public init(upstream: Upstream, replay: Bool = false) {
+        self.upstream = upstream
+        self.replay = replay
+        self.hub = SharedBroadcastHub(upstream: upstream, replay: replay)
+    }
+
+    public var subscriberCount: Int {
+        hub.subscriberCount
+    }
+
+    @inlinable
+    @discardableResult
+    public func subscribe(_ yield: @escaping @Sendable (Element) -> Void) -> any CancellableToken {
+        hub.subscribe(yield)
+    }
+}
+
+// MARK: - Merge (2-Arity & Homogeneous Collection)
 
 public struct MergeSignal<Element: Sendable>: Signal {
     @usableFromInline let sources: [AnySignal<Element>]
@@ -270,10 +412,30 @@ public struct MergeSignal<Element: Sendable>: Signal {
 
     @discardableResult
     public func subscribe(_ yield: @escaping @Sendable (Element) -> Void) -> any CancellableToken {
+        guard !sources.isEmpty else {
+            return EmptySubscriptionToken.shared
+        }
         let tokens = sources.map { $0.subscribe(yield) }
         return SubscriptionBag(tokens)
     }
 }
+
+@inlinable
+public func merge<A: Signal, B: Signal>(
+    _ a: A,
+    _ b: B
+) -> MergeSignal<A.Element> where A.Element == B.Element {
+    MergeSignal([a.eraseToAnySignal(), b.eraseToAnySignal()])
+}
+
+@inlinable
+public func merge<C: Collection>(
+    _ signals: C
+) -> MergeSignal<C.Element.Element> where C.Element: Signal {
+    MergeSignal(signals)
+}
+
+// MARK: - CombineLatest (2-Arity, 3-Arity, 4-Arity & Homogeneous Collection)
 
 public struct CombineLatest2Signal<A: Signal, B: Signal>: Signal {
     public typealias Element = (A.Element, B.Element)
@@ -353,6 +515,145 @@ public struct CombineLatest3Signal<A: Signal, B: Signal, C: Signal>: Signal {
     }
 }
 
+public struct CombineLatest4Signal<A: Signal, B: Signal, C: Signal, D: Signal>: Signal {
+    public typealias Element = (A.Element, B.Element, C.Element, D.Element)
+    @usableFromInline let a: A
+    @usableFromInline let b: B
+    @usableFromInline let c: C
+    @usableFromInline let d: D
+
+    @inlinable
+    public init(_ a: A, _ b: B, _ c: C, _ d: D) {
+        self.a = a
+        self.b = b
+        self.c = c
+        self.d = d
+    }
+
+    @discardableResult
+    public func subscribe(
+        _ yield: @escaping @Sendable ((A.Element, B.Element, C.Element, D.Element)) -> Void
+    ) -> any CancellableToken {
+        let latest = Mutex<(
+            Optional<A.Element>,
+            Optional<B.Element>,
+            Optional<C.Element>,
+            Optional<D.Element>
+        )>((.none, .none, .none, .none))
+        let tokA = a.subscribe { va in
+            let quad = latest.withLock { s -> Optional<(A.Element, B.Element, C.Element, D.Element)> in
+                s.0 = .some(va)
+                if let vb = s.1, let vc = s.2, let vd = s.3 { return (va, vb, vc, vd) }
+                return .none
+            }
+            if let quad { yield(quad) }
+        }
+        let tokB = b.subscribe { vb in
+            let quad = latest.withLock { s -> Optional<(A.Element, B.Element, C.Element, D.Element)> in
+                s.1 = .some(vb)
+                if let va = s.0, let vc = s.2, let vd = s.3 { return (va, vb, vc, vd) }
+                return .none
+            }
+            if let quad { yield(quad) }
+        }
+        let tokC = c.subscribe { vc in
+            let quad = latest.withLock { s -> Optional<(A.Element, B.Element, C.Element, D.Element)> in
+                s.2 = .some(vc)
+                if let va = s.0, let vb = s.1, let vd = s.3 { return (va, vb, vc, vd) }
+                return .none
+            }
+            if let quad { yield(quad) }
+        }
+        let tokD = d.subscribe { vd in
+            let quad = latest.withLock { s -> Optional<(A.Element, B.Element, C.Element, D.Element)> in
+                s.3 = .some(vd)
+                if let va = s.0, let vb = s.1, let vc = s.2 { return (va, vb, vc, vd) }
+                return .none
+            }
+            if let quad { yield(quad) }
+        }
+        return SubscriptionBag([tokA, tokB, tokC, tokD])
+    }
+}
+
+/// Combines a homogeneous collection of `Signal`s, emitting a complete `[Upstream.Element]` snapshot
+/// whenever all signals have produced at least one value and any upstream subsequently updates.
+public struct CombinedCollectionSignal<Upstream: Signal>: Signal {
+    public typealias Element = [Upstream.Element]
+    @usableFromInline let sources: [Upstream]
+
+    @inlinable
+    public init<C: Collection>(_ signals: C) where C.Element == Upstream {
+        self.sources = Array(signals)
+    }
+
+    @discardableResult
+    public func subscribe(_ yield: @escaping @Sendable ([Upstream.Element]) -> Void) -> any CancellableToken {
+        let count = sources.count
+        guard count > 0 else {
+            yield([])
+            return EmptySubscriptionToken.shared
+        }
+        let state = Mutex<(values: [Optional<Upstream.Element>], filled: Int)>((
+            Array(repeating: .none, count: count),
+            0
+        ))
+        var tokens: [any CancellableToken] = []
+        tokens.reserveCapacity(count)
+        for (index, source) in sources.enumerated() {
+            let tok = source.subscribe { value in
+                let snapshot = state.withLock { s -> Optional<[Upstream.Element]> in
+                    if s.values[index] == nil {
+                        s.filled += 1
+                    }
+                    s.values[index] = .some(value)
+                    guard s.filled == count else { return .none }
+                    return s.values.compactMap { $0 }
+                }
+                if let snapshot {
+                    yield(snapshot)
+                }
+            }
+            tokens.append(tok)
+        }
+        return SubscriptionBag(tokens)
+    }
+}
+
+@inlinable
+public func combineLatest<A: Signal, B: Signal>(
+    _ a: A,
+    _ b: B
+) -> CombineLatest2Signal<A, B> {
+    CombineLatest2Signal(a, b)
+}
+
+@inlinable
+public func combineLatest<A: Signal, B: Signal, C: Signal>(
+    _ a: A,
+    _ b: B,
+    _ c: C
+) -> CombineLatest3Signal<A, B, C> {
+    CombineLatest3Signal(a, b, c)
+}
+
+@inlinable
+public func combineLatest<A: Signal, B: Signal, C: Signal, D: Signal>(
+    _ a: A,
+    _ b: B,
+    _ c: C,
+    _ d: D
+) -> CombineLatest4Signal<A, B, C, D> {
+    CombineLatest4Signal(a, b, c, d)
+}
+
+@inlinable
+public func combineLatest<C: Collection>(
+    _ signals: C
+) -> CombinedCollectionSignal<C.Element> where C.Element: Signal {
+    CombinedCollectionSignal(signals)
+}
+
 // MARK: - HandleEvents (Voice Slot Lifecycle & Telemetry Hooks)
 
 public struct HandleEventsSignal<Upstream: Signal>: Signal {
@@ -391,6 +692,43 @@ public struct HandleEventsSignal<Upstream: Signal>: Signal {
             innerToken.cancel()
             cancelHook()
         }
+    }
+}
+
+// MARK: - Allocation-Free Indexed Repeat Sequence
+
+public struct IndexedRepeatSequence<Element: Sendable>: Sequence, Sendable {
+    public let element: Element
+    public let count: Int
+
+    @inlinable
+    public init(element: Element, count: Int) {
+        self.element = element
+        self.count = Swift.max(0, count)
+    }
+
+    public struct Iterator: IteratorProtocol {
+        @usableFromInline let element: Element
+        @usableFromInline let count: Int
+        @usableFromInline var index: Int = 0
+
+        @inlinable
+        init(element: Element, count: Int) {
+            self.element = element
+            self.count = count
+        }
+
+        @inlinable
+        public mutating func next() -> Optional<(Int, Element)> {
+            guard index < count else { return .none }
+            defer { index += 1 }
+            return (index, element)
+        }
+    }
+
+    @inlinable
+    public func makeIterator() -> Iterator {
+        Iterator(element: element, count: count)
     }
 }
 
@@ -455,6 +793,12 @@ extension Signal {
         SwitchLatestSignal(upstream: self, transform: transform)
     }
 
+    /// Share a single ref-counted (`0 <-> N`) subscription to this signal across multiple downstream subscribers.
+    @inlinable
+    public func share(replay: Bool = false) -> SharedSignal<Self> {
+        SharedSignal(upstream: self, replay: replay)
+    }
+
     @inlinable
     public func combineLatest<Other: Signal>(
         _ other: Other
@@ -468,6 +812,15 @@ extension Signal {
         _ c: C
     ) -> CombineLatest3Signal<Self, B, C> {
         CombineLatest3Signal(self, b, c)
+    }
+
+    @inlinable
+    public func combineLatest<B: Signal, C: Signal, D: Signal>(
+        _ b: B,
+        _ c: C,
+        _ d: D
+    ) -> CombineLatest4Signal<Self, B, C, D> {
+        CombineLatest4Signal(self, b, c, d)
     }
 
     @inlinable
@@ -488,10 +841,10 @@ extension Signal {
 
     /// Broadcast each emitted value across `0..<count` indexed channels `(channelIndex, element)`.
     @inlinable
-    public func `repeat`(count: Int) -> some Signal<(Int, Element)> {
+    public func `repeat`(count: Int) -> FlatMapSequenceSignal<Self, IndexedRepeatSequence<Element>> {
         let n = max(0, count)
         return flatMapSequence { value in
-            (0..<n).map { ($0, value) }
+            IndexedRepeatSequence(element: value, count: n)
         }
     }
 
@@ -515,7 +868,9 @@ extension Signal where Element: Equatable {
 
 /// Synchronously broadcast a static element across `0..<count` indexed channels `(channelIndex, element)`.
 @inlinable
-public func `repeat`<Element: Sendable>(_ element: Element, count: Int) -> some Signal<(Int, Element)> {
-    let n = max(0, count)
-    return (0..<n).map { ($0, element) }.signal
+public func `repeat`<Element: Sendable>(
+    _ element: Element,
+    count: Int
+) -> SequenceSignal<IndexedRepeatSequence<Element>> {
+    SequenceSignal(IndexedRepeatSequence(element: element, count: count))
 }
