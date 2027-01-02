@@ -30,6 +30,7 @@ extension Dispose {
 	}
 }
 
+#if os(macOS)
 @Suite
 struct MachTests {
 	let domain = "tools.ars.ipc.test.example"
@@ -122,3 +123,4 @@ struct MachTests {
 		((), ()) = try await (recv, send)
 	}
 }
+#endif

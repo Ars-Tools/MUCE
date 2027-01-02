@@ -8,12 +8,14 @@
 //@usableFromInline
 //@_silgen_name("bootstrap_port")
 //let bootstrap_port: mach_port_t
+#if os(macOS)
 @usableFromInline
 @_silgen_name("bootstrap_register")
 func bootstrap_register(_: mach_port_t, _: UnsafePointer<CChar>, _: mach_port_t) -> kern_return_t
 @usableFromInline
 @_silgen_name("bootstrap_look_up")
 func bootstrap_look_up(_: mach_port_t, _: UnsafePointer<CChar>, _: Optional<UnsafeMutablePointer<mach_port_t>>) -> kern_return_t
+#endif
 extension Mach {
 	public struct Permission: Sendable {
 		public typealias RawValue = UInt32
@@ -61,6 +63,7 @@ extension Mach.Port {
 		try insert(control: control).get()
 	}
 }
+#if os(macOS)
 extension Mach.Port {
 	@_disfavoredOverload
 	@inlinable
@@ -93,6 +96,7 @@ extension Mach {
 		try Resolve(for: name).get()
 	}
 }
+#endif
 extension Mach {
 	@dynamicMemberLookup
 	public struct Error {
